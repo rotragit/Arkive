@@ -9,6 +9,9 @@ When a version is tagged, its section here becomes the GitHub release notes
 
 ## [Unreleased]
 
+### Fixed
+- Honor `DOCKER_HOST` during startup and Docker client initialization, allowing socket proxies and alternative Unix sockets without the default socket mount.
+
 ## [0.7.6] - 2026-12-24
 
 Arkive 0.7.6 fixes SQLite dumps that were recorded as good when the copy was empty or half-written. It also reports a saved job that can never run as overdue straight away.
