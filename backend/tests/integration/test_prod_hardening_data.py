@@ -746,3 +746,26 @@ def test_cli_restic_env_uses_engine_repo_and_encryption_password(tmp_path):
     assert env["RESTIC_PASSWORD"] == "restic-pass"
     assert env["RESTIC_REPOSITORY"] == "rclone:sf1:bk/arkive-backups"
     assert env["RCLONE_CONFIG"] == str(tmp_path / "rclone.conf")
+
+
+async def test_existing_remote_target_lifecycle_preserves_config(client):
+    data = await do_setup(client)
+    cm = _attach_cloud_manager(client)
+    original = "[pcloud]\ntype = pcloud\n"
+    cm.rclone_config.write_text(original)
+    headers = auth_headers(data["api_key"])
+    config = {"remote_name": "pcloud", "remote_path": "backup/arkive"}
+    response = await client.post(
+        "/api/targets", json={"name": "pCloud", "type": "rclone", "config": config}, headers=headers
+    )
+    assert response.status_code == 201, response.text
+    assert "warning" not in response.json()
+    target_id = response.json()["id"]
+    with patch("app.services.cloud_manager.run_command", new_callable=AsyncMock) as mock_run:
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="", duration_seconds=0.1)
+        response = await client.post(f"/api/targets/{target_id}/test", headers=headers)
+        assert response.json()["success"] is True
+        assert mock_run.call_args.args[0] == ["rclone", "lsd", "pcloud:"]
+    response = await client.delete(f"/api/targets/{target_id}", headers=headers)
+    assert response.status_code == 200
+    assert cm.rclone_config.read_text() == original

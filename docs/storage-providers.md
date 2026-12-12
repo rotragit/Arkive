@@ -1,6 +1,6 @@
 # Storage providers
 
-A storage target is where Arkive keeps a restic repository. Arkive supports seven kinds of target: a local path, SFTP, Backblaze B2, S3-compatible storage, Wasabi, Dropbox and Google Drive. Everything except the local path goes through [rclone](https://rclone.org/).
+A storage target is where Arkive keeps a restic repository. Arkive supports eight kinds of target: a local path, SFTP, Backblaze B2, S3-compatible storage, Wasabi, Dropbox, Google Drive and existing rclone remotes. Everything except the local path goes through [rclone](https://rclone.org/).
 
 ## How targets work
 
@@ -41,6 +41,7 @@ The `config` you send replaces the stored one, so include every field.
 | SFTP | `rclone:<target-id>:<remote path>/arkive-backups` |
 | B2, S3, Wasabi | `rclone:<target-id>:<bucket>/arkive-backups` |
 | Dropbox, Google Drive | `rclone:<target-id>:arkive-backups` |
+| Existing rclone remote | `rclone:<remote-name>:<remote path>/arkive-backups` |
 
 `<target-id>` is the rclone remote name Arkive uses, not part of the storage path. The [recovery kit](recovery-kit.md) lists the exact repository of every target.
 
@@ -58,6 +59,12 @@ The `bandwidth_limit` setting caps uploads, in KiB/s, using restic's `--limit-up
 curl -X PUT -H "X-API-Key: $ARKIVE_API_KEY" -H "Content-Type: application/json" \
   -d '{"value": "5000"}' http://localhost:8200/api/settings/bandwidth_limit
 ```
+
+## Existing rclone remote
+
+Configure a named remote (for example pCloud) using rclone outside Arkive. Copy the configuration into the persistent `/config/rclone.conf` with mode 0600 and permissions for the Arkive process. Use a separate remote configuration for Arkive; do not bind-mount a single read-only config file because other providers require atomic updates.
+
+Select **Existing rclone remote**, enter its name (letters, digits, underscores and hyphens) and a relative directory such as `backup/arkive`. The repository is `rclone:pcloud:backup/arkive/arkive-backups` for a remote named `pcloud`. The directory may be empty to use the remote root. For this provider use only ASCII letters, digits, dots, underscores, hyphens and slashes in directory names; dot and parent segments are rejected. The connection test lists the remote root; it does not prove that the repository is writable. Keep credentials and the restic password separately for disaster recovery. Removing the target does not remove the remote configuration. Arkive cannot infer whether an arbitrary remote is offsite.
 
 ## Local path
 

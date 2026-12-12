@@ -275,12 +275,14 @@ async def _offsite_target(db: aiosqlite.Connection) -> dict:
         targets = await cursor.fetchall()
     except _DB_ERRORS:
         return _step("offsite_target", TODO)
-    offsite = [t for t in targets if t[1] != "local"]
+    offsite = [t for t in targets if t[1] not in ("local", "rclone")]
     enabled = [t for t in offsite if t[2]]
     if enabled:
         return _step("offsite_target", DONE, _names(enabled))
     if offsite:
         return _step("offsite_target", TODO, f"Disabled: {_names(offsite)}")
+    if any(t[1] == "rclone" for t in targets):
+        return _step("offsite_target", TODO, "Verify the physical location of the configured rclone remote.")
     if targets:
         return _step("offsite_target", TODO, f"Only local targets are configured: {_names(targets)}")
     return _step("offsite_target", TODO)
