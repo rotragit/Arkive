@@ -157,3 +157,18 @@ Arkive accepts two kinds of token:
 3. Paste the client ID, the client secret and the JSON that rclone prints into Arkive.
 
 The repository is the `arkive-backups` folder in the root of your Drive. To put it under a different folder, add `folder_id` (the ID of a Drive folder) to the target's config through the API. Arkive passes it to rclone as `root_folder_id`.
+
+### pCloud European accounts
+
+When configuring a pCloud remote using separate browser
+authorization (`rclone authorize "pcloud"`), European
+accounts may require the API hostname to be set explicitly:
+
+    rclone config update pcloud hostname eapi.pcloud.com
+
+Use the same rclone configuration file that Arkive uses.
+An incorrect regional hostname may cause pCloud error 2094
+(`Invalid access_token provided`) even with a valid token.
+
+Preserve administrator-managed rclone configuration securely
+outside the protected server for disaster recovery.
