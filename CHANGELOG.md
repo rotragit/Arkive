@@ -9,6 +9,9 @@ When a version is tagged, its section here becomes the GitHub release notes
 
 ## [Unreleased]
 
+### Fixed
+- Honor `DOCKER_HOST` during startup and Docker client initialization, allowing socket proxies and alternative Unix sockets without the default socket mount.
+
 ## [0.7.3] - 2026-12-07
 
 Arkive 0.7.3 backs up SQLite databases whose schema is written for a newer SQLite than the one in the Arkive image. audiobookshelf 2.20.0 and later is the known case: its database was not backed up, and every backup ended as `partial`.
