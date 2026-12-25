@@ -391,6 +391,7 @@ const DEMO_CONTAINERS = {
 
 const DEMO_SETTINGS = {
   backup_timeout_minutes: 60,
+  automatic_docker_backup: false,
   encryption_password_set: true,
   api_key_set: true,
   server_name: 'tower',

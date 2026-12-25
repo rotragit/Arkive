@@ -123,3 +123,43 @@ repositories and directories bearing `.arkive-exclude` are excluded from candida
 status. Existing arbitrary rclone remotes may point at local storage that cannot
 be inferred from their name; review these and all other mounts before enabling
 any future automatic backup policy. The inventory never enables backup itself.
+
+
+### Experimental automatic Docker file backups
+
+Enable **Settings → General → Automatic Docker Backup** only after reviewing the
+Docker mount inventory and storage targets. The setting is off by default and
+persists in the existing settings database. Full and custom jobs scan Docker
+again immediately before file upload, adding accessible application mounts to
+the existing job and watched-directory paths. Database-only and flash jobs
+retain their previous source selection. A shared source is selected once; an
+already covered path is not added as a new explicit restic source. Single files
+and named volumes are supported. No watched-directory rows are created.
+
+An unavailable application mount or failed Docker discovery makes the job
+partial even if the remaining data is uploaded successfully to every target.
+Check the job's error message and activity log. A path is not proven protected
+until a successful backup and restore have been checked. New mounts can appear
+without restarting Arkive if they are visible through existing read-only mounts.
+
+Existing watched-directory filters and positive job filters are retained. The
+explicit-root check understands literal path components, `*`, `?` and `**`;
+unsupported job filter syntax fails the automatic run rather than risking a
+bypass. Ambiguous aliases, cache markers and overlaps with disabled watched
+paths or excluded internal storage are handled conservatively. Existing manual
+sources are not rewritten; disabling a watched entry is not a recursive opt-out
+for an already monitored parent. Persistent per-mount opt-out controls and
+coverage history are not implemented in this increment.
+
+For repository safety, all configured targets (even disabled ones) are checked.
+Direct local paths and simple rclone aliases pointing to absolute local paths
+are recognized; direct network backends such as pCloud are supported. Unknown
+rclone wrappers, missing configurations or unverifiable overrides fail the run
+before upload. A manual source overlapping a known local repository also fails
+rather than ingesting the repository. Network endpoints must not expose the
+repository through a separate application mount. This is a conservative safety
+check, not a proof against arbitrary filesystem or Docker changes during a run.
+
+Do not enable on production until a representative restore is verified. Generic
+file backups are not database-consistency guarantees. Changing the set of source
+paths may create additional restic retention groups; retention rules are unchanged.

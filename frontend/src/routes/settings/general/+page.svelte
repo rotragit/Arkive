@@ -26,6 +26,7 @@
   let logLevel = 'INFO';
   let dumpCompression = 'none';
   let backupTimeoutMinutes: number | string = 60;
+  let automaticDockerBackup = false;
   let drillEnabled = true;
   let drillSchedule = '0 7 * * 0';
   let drillMaxDatabases: number | string = 3;
@@ -41,12 +42,12 @@
   function snapshot(): string {
     return JSON.stringify({
       serverName, retentionDays, keepDaily, keepWeekly, keepMonthly, logLevel,
-      dumpCompression, backupTimeoutMinutes, drillEnabled, drillSchedule, drillMaxDatabases, drillMaxDumpMb,
+      dumpCompression, backupTimeoutMinutes, automaticDockerBackup, drillEnabled, drillSchedule, drillMaxDatabases, drillMaxDumpMb,
     });
   }
   $: currentValues = JSON.stringify({
     serverName, retentionDays, keepDaily, keepWeekly, keepMonthly, logLevel,
-    dumpCompression, backupTimeoutMinutes, drillEnabled, drillSchedule, drillMaxDatabases, drillMaxDumpMb,
+    dumpCompression, backupTimeoutMinutes, automaticDockerBackup, drillEnabled, drillSchedule, drillMaxDatabases, drillMaxDumpMb,
   });
   $: isDirty = !loading && originalValues !== currentValues;
 
@@ -79,6 +80,7 @@
       logLevel = data.log_level || 'INFO';
       dumpCompression = data.dump_compression === 'gzip' ? 'gzip' : 'none';
       backupTimeoutMinutes = data.backup_timeout_minutes ?? 60;
+      automaticDockerBackup = data.automatic_docker_backup === true;
       drillEnabled = data.restore_drill_enabled !== false && data.restore_drill_enabled !== 'false';
       drillSchedule = data.restore_drill_schedule || '0 7 * * 0';
       drillMaxDatabases = Number(data.restore_drill_max_databases) || 3;
@@ -103,6 +105,7 @@
       keep_daily: keepDaily, keep_weekly: keepWeekly, keep_monthly: keepMonthly,
       log_level: logLevel,
       dump_compression: dumpCompression,
+      automatic_docker_backup: automaticDockerBackup,
       backup_timeout_minutes: backupTimeoutMinutes === '' ? NaN : Number(backupTimeoutMinutes),
       restore_drill_enabled: drillEnabled,
       restore_drill_schedule: drillSchedule.trim(),
@@ -201,6 +204,19 @@
           mono={true}
         />
       </div>
+    </SectionCard>
+
+    <SectionCard title="Automatic Docker Backup" description="Experimental: discover persistent Docker mounts before full and custom backups">
+      <FormToggle
+        id="automatic-docker-backup"
+        checked={automaticDockerBackup}
+        label="Include accessible Docker mounts automatically"
+        description="Off by default. Existing watched directories and their filters are retained. Unavailable mounts make a run incomplete."
+        on:change={(e) => (automaticDockerBackup = e.detail.checked)}
+      />
+      <p class="text-xs text-text-secondary mt-2">
+        Review Docker Mount Discovery and storage targets before enabling. Raw file backups do not guarantee database consistency. Per-mount opt-out controls are not yet available.
+      </p>
     </SectionCard>
 
     <SectionCard title="Backup Timeout" description="Maximum runtime for each target's backup attempt, including scanning and uploading">

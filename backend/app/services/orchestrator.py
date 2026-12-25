@@ -17,6 +17,13 @@ from app.core.config import ArkiveConfig
 from app.core.context import current_run_id
 from app.core.event_bus import EventBus
 from app.core.security import decrypt_config
+from app.services.automatic_sources import (
+    AUTO_JOB_TYPES,
+    SETTING,
+    local_repository_paths,
+    select_sources,
+    validate_manual_storage,
+)
 from app.services.backup_engine import EXCLUDE_MARKER, BackupEngine
 from app.services.cloud_manager import CloudManager
 from app.services.database_health import SizeCheckResult, check_dump_sizes, not_running_error, result_key
@@ -37,6 +44,7 @@ from app.services.lock_manager import (
     BackupLockManager,
     _get_proc_start_time,  # noqa: F401 — re-export for backward compat
 )
+from app.services.mount_discovery import scan_mounts
 from app.services.mysql_accounts import ACCOUNTS_DB_NAME, ACCOUNTS_KIND
 from app.services.notifier import Notifier
 from app.services.repo_paths import build_repo_path
@@ -740,6 +748,13 @@ class BackupOrchestrator:
                     warnings.append(f"backup path(s) not found: {', '.join(missing_paths)}")
 
                 excludes = json.loads(job.get("exclude_patterns", "[]"))
+                if job_type in AUTO_JOB_TYPES and await self._automatic_enabled(db):
+                    additional, coverage_warnings = await self._automatic_sources(
+                        db, backup_paths, watched_rules, excludes, targets_json
+                    )
+                    backup_paths.extend(additional)
+                    warnings.extend(coverage_warnings)
+                    logger.info("Automatic Docker backup: %d additional source(s)", len(additional))
                 excludes.extend(watched_excludes)
                 excludes.extend(await self._internal_excludes(db))
                 tags = [f"job:{job_id}", f"run:{run_id}"]
@@ -1161,6 +1176,47 @@ class BackupOrchestrator:
                 await db.commit()
         except Exception as e:
             logger.debug("Could not record discovery outcome: %s", e)
+
+    async def _automatic_enabled(self, db) -> bool:
+        # Unlike optional tuning settings, a failed read must not silently
+        # disable requested backup coverage.
+        cursor = await db.execute("SELECT value FROM settings WHERE key = ?", (SETTING,))
+        row = await cursor.fetchone()
+        if row is None:
+            return False
+        if row[0] not in ("true", "false"):
+            raise ValueError("Invalid automatic Docker backup setting")
+        return row[0] == "true"
+
+    async def _automatic_sources(self, db, paths, watched_rules, job_excludes, targets) -> tuple[list[str], list[str]]:
+        """Resolve once per file backup, before uploading to any target."""
+        docker = getattr(self.backup_engine, "docker_client", None)
+        # Inspect all configured repositories, including disabled targets: they
+        # may still contain historical snapshots and must never be re-ingested.
+        cursor = await db.execute("SELECT id, type, config FROM storage_targets")
+        repos = []
+        for row in await cursor.fetchall():
+            cfg = decrypt_config(row[2] or "{}", str(self.config.config_dir))
+            repos.append(build_repo_path({"id": row[0], "type": row[1], "config": cfg}))
+        # Legacy jobs can embed complete target definitions instead of IDs.
+        repos.extend(build_repo_path(target) for target in targets if isinstance(target, dict))
+        local_repos = await asyncio.to_thread(
+            local_repository_paths, list(dict.fromkeys(repos)), self.config.rclone_config
+        )
+        await asyncio.to_thread(validate_manual_storage, paths, local_repos)
+        if docker is None:
+            return [], ["Docker mount discovery unavailable; automatic sources were not selected"]
+        protected = [str(self.config.config_dir), "/cache", "/backups", *local_repos]
+        try:
+            inventory = await asyncio.to_thread(scan_mounts, docker, protected)
+        except Exception as exc:
+            logger.warning("Automatic Docker mount discovery failed (%s)", type(exc).__name__)
+            return [], ["Docker mount discovery failed; automatic sources were not selected"]
+        cursor = await db.execute("SELECT path FROM watched_directories WHERE enabled = 0")
+        disabled = [row[0] for row in await cursor.fetchall()]
+        return await asyncio.to_thread(
+            select_sources, inventory, paths, watched_rules, disabled, job_excludes, protected, local_repos
+        )
 
     async def _internal_excludes(self, db) -> list[str]:
         """Exclusions that keep Arkive's own storage out of its snapshots.

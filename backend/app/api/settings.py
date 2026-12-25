@@ -73,7 +73,7 @@ _BOUNDED_INT_KEYS = {
     "dump_shrink_alert_percent": (0, 95),
     "dump_shrink_min_mb": (0, 1024 * 1024),
 }
-_BOOL_KEYS = {"restore_drill_enabled"}
+_BOOL_KEYS = {"restore_drill_enabled", "automatic_docker_backup"}
 _CHOICE_KEYS = {"dump_compression": {"none", "gzip"}}
 _HTTP_URL_RE = re.compile(r"^https?://[^\s/?#]+[^\s]*$")
 
@@ -228,6 +228,7 @@ async def get_settings(db: aiosqlite.Connection = Depends(get_db)):
         "backup_timeout_minutes": _int_setting(
             values, "backup_timeout_minutes", int(DEFAULTS["backup_timeout_minutes"])
         ),
+        "automatic_docker_backup": values.get("automatic_docker_backup", "false") == "true",
         "heartbeat_url": values.get("heartbeat_url", DEFAULTS["heartbeat_url"]),
         "stale_backup_hours": _int_setting(values, "stale_backup_hours", 0),
         "dump_compression": values.get("dump_compression", DEFAULTS["dump_compression"]),
@@ -282,6 +283,7 @@ WRITABLE_SETTINGS = {
     "warn_disk_space_bytes",
     "bandwidth_limit",
     "backup_timeout_minutes",
+    "automatic_docker_backup",
     "heartbeat_url",
     "stale_backup_hours",
     "dump_compression",

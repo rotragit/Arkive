@@ -226,6 +226,7 @@ export interface FileNode {
 // ── Settings ──
 export interface ArkiveSettings {
   backup_timeout_minutes?: number;
+  automatic_docker_backup?: boolean;
   server_name: string;
   timezone: string;
   /** The container's time zone, the one schedules run in. Read-only. */
