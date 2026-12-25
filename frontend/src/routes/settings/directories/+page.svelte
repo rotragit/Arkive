@@ -3,10 +3,11 @@
 	import { api } from '$lib/api/client';
 	import type { DockerMountInventory, DockerMountPolicy, MountCoveragePreview } from '$lib/types';
 	import { addToast } from '$lib/stores/app';
-	import { onMount, tick } from 'svelte';
+	import { onMount } from 'svelte';
 	import { FolderOpen, Search, Plus, Check, ShieldCheck, ShieldAlert, Shield } from 'lucide-svelte';
 	import FormInput from '$lib/components/ui/FormInput.svelte';
 	import StatusBadge from '$lib/components/shared/StatusBadge.svelte';
+	import ModalShell from '$lib/components/ui/ModalShell.svelte';
 	import MountDetails from './MountDetails.svelte';
 
 	let directories: any[] = [];
@@ -130,7 +131,7 @@
 		}
 	}
 
-	async function editMountPolicy(mount: DockerMountInventory['mounts'][number] | DockerMountPolicy) {
+	function editMountPolicy(mount: DockerMountInventory['mounts'][number] | DockerMountPolicy) {
 		if (policyRevision === null || policySaving || (mount.type !== 'bind' && mount.type !== 'volume')) return;
 		const saved = policies.find(p => mountKey(p) === mountKey(mount));
 		editingPolicy = { type: mount.type, source: mount.source, volume_name: mount.type === 'volume' ? mount.volume_name : null,
@@ -138,8 +139,12 @@
 		policyExcluded = editingPolicy.excluded;
 		policyPatterns = editingPolicy.exclude_patterns.join('\n');
 		policyError = '';
-		await tick();
-		document.getElementById('mount-policy-editor')?.scrollIntoView?.({ block: 'nearest' });
+	}
+
+	function closeMountPolicy() {
+		if (policySaving) return;
+		editingPolicy = null;
+		policyError = '';
 	}
 
 	async function saveMountPolicy(remove = false) {
@@ -547,7 +552,7 @@
 	<div class="card space-y-3">
 		<h3 class="font-semibold text-text">Saved Docker mount exclusions</h3>
 		<p class="text-xs text-text-secondary">Applied only to full and custom backups when Automatic Docker Backup is enabled. Rules also filter manual source paths and known aliases. They do not disable database dumps. Shared sources have one policy; inherited rules are evaluated by the preview, not the inventory counters.</p>
-		{#if policyError}<p class="text-danger text-sm" role="alert">{policyError}</p>{/if}
+		{#if policyError && !editingPolicy}<p class="text-danger text-sm" role="alert">{policyError}</p>{/if}
 		<button class="btn-secondary text-xs" disabled={policySaving} on:click={async () => { editingPolicy = null; await loadPolicies(); }}>Reload saved policies</button>
 		{#if policyRevision !== null && policies.length === 0}<p class="text-sm text-text-secondary">No saved mount exclusions.</p>{/if}
 		<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-2">
@@ -559,20 +564,7 @@
 			</div>
 		{/each}
 		</div>
-		{#if editingPolicy}
-			<div id="mount-policy-editor" class="border border-border rounded-lg p-3 space-y-3">
-				<p class="text-sm font-medium text-text break-all">Policy: {editingPolicy.volume_name || editingPolicy.source}</p>
-				<label class="flex items-center gap-2 text-sm text-text"><input type="checkbox" bind:checked={policyExcluded} disabled={policySaving} /> Exclude entire mount</label>
-				<label class="block text-sm text-text" for="mount-policy-patterns">Mount exclusion patterns (one per line)</label>
-				<textarea id="mount-policy-patterns" class="w-full rounded-lg border border-border bg-bg-surface px-3 py-2 text-sm text-text font-mono" rows="3" bind:value={policyPatterns} disabled={policySaving} placeholder="*.log"></textarea>
-				<p class="text-xs text-text-secondary">Relative to this mount. Use the same pattern syntax as watched directories. A whole-mount exclusion takes precedence.</p>
-				<div class="flex flex-wrap gap-2">
-					<button class="btn-primary" disabled={policySaving || policyRevision === null} on:click={() => saveMountPolicy()}>Save mount policy</button>
-					<button class="btn-secondary" disabled={policySaving || policyRevision === null} on:click={() => saveMountPolicy(true)}>Remove policy (allow inclusion)</button>
-					<button class="btn-secondary" disabled={policySaving} on:click={() => { editingPolicy = null; }}>Cancel</button>
-				</div>
-			</div>
-		{/if}
+
 	</div>
 
 	<!-- Manual Add -->
@@ -671,3 +663,22 @@
 		</div>
 	{/if}
 </main>
+
+<ModalShell open={editingPolicy !== null} title="Edit mount policy" maxWidth="max-w-xl"
+	closeDisabled={policySaving} closeOnBackdrop={false} on:close={closeMountPolicy}>
+		{#if editingPolicy}
+			<div class="space-y-3">
+				<p class="text-sm font-medium text-text break-all">Policy: {editingPolicy.volume_name || editingPolicy.source}</p>
+				<label class="flex items-center gap-2 text-sm text-text"><input type="checkbox" bind:checked={policyExcluded} disabled={policySaving} /> Exclude entire mount</label>
+				<label class="block text-sm text-text" for="mount-policy-patterns">Mount exclusion patterns (one per line)</label>
+				<textarea id="mount-policy-patterns" class="w-full rounded-lg border border-border bg-bg-surface px-3 py-2 text-sm text-text font-mono" rows="3" bind:value={policyPatterns} disabled={policySaving} placeholder="*.log"></textarea>
+				<p class="text-xs text-text-secondary">Relative to this mount. Use the same pattern syntax as watched directories. A whole-mount exclusion takes precedence.</p>
+				{#if policyError}<p class="text-danger text-sm" role="alert">{policyError}</p>{/if}
+				<div class="flex flex-wrap gap-2">
+					<button class="btn-primary" disabled={policySaving || policyRevision === null} on:click={() => saveMountPolicy()}>Save mount policy</button>
+					<button class="btn-secondary" disabled={policySaving || policyRevision === null} on:click={() => saveMountPolicy(true)}>Remove policy (allow inclusion)</button>
+					<button class="btn-secondary" disabled={policySaving} on:click={closeMountPolicy}>Cancel</button>
+				</div>
+			</div>
+		{/if}
+</ModalShell>

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { api } from '$lib/api/client';
 import Directories from './+page.svelte';
 
@@ -145,6 +145,45 @@ describe('Docker mount coverage views', () => {
 		expect(screen.getByRole('button', { name: 'Table' })).toHaveAttribute('aria-pressed', 'true');
 		await fireEvent.click(screen.getByRole('button', { name: /^List$/ }));
 		expect(screen.getByText('Root readable')).toBeInTheDocument();
+	});
+
+	it('opens the mount policy dialog in every view and preserves filters on cancel', async () => {
+		const save = vi.spyOn(api, 'updateDockerMountPolicies');
+		render(Directories);
+		await screen.findByText('No saved mount exclusions.');
+		await fireEvent.click(screen.getByRole('button', { name: 'Scan Docker mounts' }));
+		await screen.findByText('Showing 2 of 2 mounts');
+		await fireEvent.input(screen.getByLabelText('Search mounts'), { target: { value: 'web-app' } });
+		for (const view of ['Mosaic', 'Table', 'List']) {
+			await fireEvent.click(screen.getByRole('button', { name: view }));
+			const trigger = screen.getByRole('button', { name: 'Edit mount policy for /host/app' });
+			trigger.focus();
+			await fireEvent.click(trigger);
+			const dialog = await screen.findByRole('dialog', { name: 'Edit mount policy' });
+			await fireEvent.input(within(dialog).getByLabelText('Mount exclusion patterns (one per line)'), { target: { value: '*.log' } });
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+			await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+			expect(trigger).toHaveFocus();
+			expect(screen.getByLabelText('Search mounts')).toHaveValue('web-app');
+			expect(screen.getByRole('button', { name: view })).toHaveAttribute('aria-pressed', 'true');
+		}
+		expect(save).not.toHaveBeenCalled();
+	});
+
+	it('keeps the policy dialog and draft open on a rejected save', async () => {
+		vi.spyOn(api, 'updateDockerMountPolicies').mockRejectedValue(new Error('Invalid mount policy'));
+		render(Directories);
+		await screen.findByText('No saved mount exclusions.');
+		await fireEvent.click(screen.getByRole('button', { name: 'Scan Docker mounts' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit mount policy for /host/app' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Edit mount policy' });
+		const field = within(dialog).getByLabelText('Mount exclusion patterns (one per line)');
+		await fireEvent.input(field, { target: { value: '../outside' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save mount policy' }));
+		await within(dialog).findByText('Invalid mount policy');
+		expect(field).toHaveValue('../outside');
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 	});
 
 	it('shows server-selected roots and warnings without running a job', async () => {

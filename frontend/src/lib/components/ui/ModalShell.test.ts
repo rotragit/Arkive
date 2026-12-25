@@ -69,6 +69,16 @@ describe('ModalShell', () => {
 		expect(container.querySelector('[role="dialog"]')).toBeTruthy();
 	});
 
+	it('blocks dismissal while closeDisabled is true', async () => {
+		const { rerender } = render(ModalShell, { props: { open: true, title: 'Saving', closeDisabled: true } });
+		expect(screen.getByLabelText('Close modal')).toBeDisabled();
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		expect(screen.getByRole('dialog', { name: 'Saving' })).toBeInTheDocument();
+		await rerender({ closeDisabled: false });
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+	});
+
 	it('applies animate-modal-in class to inner panel', () => {
 		const { container } = render(ModalShell, { props: { open: true, title: 'Test' } });
 		const panel = container.querySelector('.animate-modal-in');
