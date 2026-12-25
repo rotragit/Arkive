@@ -59,6 +59,45 @@ The dashboard opens with a **Finish protecting this server** checklist. Work thr
 
 One more thing the checklist doesn't track: **set a heartbeat URL** (Settings → Monitoring) so an outside monitor alerts you when Arkive itself stops. See [Overdue backups and heartbeat](monitoring.md).
 
+## Exclude files from watched directories
+
+Open **Settings → Directories** to add or edit exclude patterns (one per line).
+These filters apply to future file backups and are scoped to the watched path
+as seen inside the Arkive container. They do not change existing snapshots.
+
+For a watched path `/data/app-a`:
+
+| Pattern | Effect |
+|---------|--------|
+| `*.log` | Files or directories with names ending in `.log`, at any depth |
+| `cache/` | Entries named `cache` at any depth, including their contents |
+| `./data/` | The `data` entry directly below `/data/app-a`, including its contents |
+| `db/tmp` | The `db/tmp` entry relative to `/data/app-a` |
+| `logs/**/old?.txt` | Matching names below `logs`, including directly inside it |
+
+A bare name or wildcard matches at any depth. A leading `./` or a path with
+multiple components anchors it to the watched root. A trailing slash does not
+restrict a match to directories (restic matches names regardless of type).
+Use `*` and `?` within a path component; `**` must be a whole component. Absolute paths, `..` components,
+negation, bracket classes and backslash escapes are not accepted in these
+scoped filters. Invalid stored filters fail the job rather than being ignored.
+Review previously saved filters, including discovery recommendations, because
+they now actually exclude files.
+
+Job-level filters retain their existing global restic syntax. Directory filters
+are appended after job filters, followed by Arkive's internal storage exclusions.
+An exclusion still applies when another enabled source includes the same path or
+a parent/child of it: explicitly named sources that match a directory filter
+are removed from the restic source list, because restic otherwise bypasses
+filters on those targets. It does not apply to a disabled watched-directory entry,
+or to another bind mount exposing the same files at a different path. Configure
+all such aliases separately. Directory filters do not disable database discovery,
+logical database dumps or other independent backup steps; use their own settings.
+Avoid watching Arkive's own configuration directory or its ancestors with
+filters that could exclude files under the dump directory. The job fails if a
+watched-directory filter excludes the dump directory itself.
+After changing filters, inspect the next snapshot and verify a restore.
+
 ## Other Docker hosts
 
 Arkive is built for Unraid but runs on any Docker host. The [README](https://github.com/islamdiaa/Arkive#quick-start) has a Docker Compose file and a `docker run` command with the same mappings. On a host without an Unraid flash drive, Arkive skips the flash backup instead of failing it.

@@ -13,6 +13,7 @@ When a version is tagged, its section here becomes the GitHub release notes
 - Support administrator-configured rclone remotes, including pCloud, as storage targets.
 
 ### Fixed
+- Apply watched-directory exclusions to file backups, with filters scoped to each source; allow editing them in Settings. Existing saved filters now take effect, so review them before the next backup.
 - Honor `DOCKER_HOST` during startup and Docker client initialization, allowing socket proxies and alternative Unix sockets without the default socket mount.
 
 ## [0.7.6] - 2026-12-24

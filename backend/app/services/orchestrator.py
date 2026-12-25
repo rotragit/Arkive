@@ -41,6 +41,7 @@ from app.services.mysql_accounts import ACCOUNTS_DB_NAME, ACCOUNTS_KIND
 from app.services.notifier import Notifier
 from app.services.repo_paths import build_repo_path
 from app.services.retention import read_retention_settings
+from app.utils.directory_excludes import filter_explicit_sources, scoped_directory_excludes
 from app.utils.mounts import host_path_for
 
 logger = logging.getLogger("arkive.orchestrator")
@@ -713,10 +714,23 @@ class BackupOrchestrator:
                 backup_paths.extend(resolved_job_paths)
 
                 # Also include enabled watched directories
-                cursor = await db.execute("SELECT path FROM watched_directories WHERE enabled = 1")
+                cursor = await db.execute("SELECT path, exclude_patterns FROM watched_directories WHERE enabled = 1")
+                watched_rules = []
+                watched_excludes = []
                 for row in await cursor.fetchall():
                     if row["path"] not in backup_paths:
                         backup_paths.append(row["path"])
+                    try:
+                        patterns = json.loads(row["exclude_patterns"])
+                        watched_excludes.extend(scoped_directory_excludes(row["path"], patterns))
+                    except (ValueError, TypeError) as exc:
+                        raise ValueError(f"Invalid exclusions for watched directory {row['path']!r}: {exc}") from exc
+                    watched_rules.append((row["path"], patterns))
+                # Explicit targets bypass restic's filters; do not re-add a
+                # subtree that an enabled watched directory excludes.
+                backup_paths = filter_explicit_sources(backup_paths, watched_rules)
+                if str(self.config.dump_dir) not in backup_paths:
+                    raise ValueError("Watched directory exclusions cover Arkive's own dump directory")
 
                 # restic silently drops source paths that don't exist; surface
                 # them instead of reporting a backup that misses a directory.
@@ -726,6 +740,7 @@ class BackupOrchestrator:
                     warnings.append(f"backup path(s) not found: {', '.join(missing_paths)}")
 
                 excludes = json.loads(job.get("exclude_patterns", "[]"))
+                excludes.extend(watched_excludes)
                 excludes.extend(await self._internal_excludes(db))
                 tags = [f"job:{job_id}", f"run:{run_id}"]
 

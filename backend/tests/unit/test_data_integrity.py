@@ -895,6 +895,78 @@ class TestOrchestratorFailureHandling:
         assert watched_id not in captured_paths["paths"]
 
     @pytest.mark.asyncio
+    async def test_watched_directory_exclusions_are_passed_to_every_target(self, db_path, mock_config):
+        parent = mock_config.config_dir / "apps"
+        app_a = parent / "app-a"
+        app_b = parent / "app-b"
+        for path in (app_a / "cache", app_b):
+            path.mkdir(parents=True)
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute(
+                "UPDATE backup_jobs SET directories = ?, exclude_patterns = ? WHERE id = 'job-1'",
+                (json.dumps([str(parent), "a", str(app_a / "cache")]), json.dumps(["*.tmp"])),
+            )
+            await db.executemany(
+                "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("a", str(app_a), "A", json.dumps(["cache/", "*.log"]), 1),
+                    ("b", str(app_b), "B", "[]", 1),
+                    ("disabled", str(parent), "Disabled", json.dumps(["*.txt"]), 0),
+                ],
+            )
+            await db.execute(
+                "INSERT INTO storage_targets (id, name, type, enabled, config) VALUES ('target-2', 'Second', 'local', 1, '{}')"
+            )
+            await db.commit()
+
+        with patch("app.services.orchestrator.decrypt_config", return_value={}):
+            orchestrator = make_orchestrator(mock_config)
+            orchestrator._self_backup = AsyncMock()
+            orchestrator._internal_excludes = AsyncMock(return_value=["/internal/repo"])
+            result = await orchestrator.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+
+        assert result["status"] == "success"
+        assert orchestrator.backup_engine.backup.await_count == 2
+        for call in orchestrator.backup_engine.backup.await_args_list:
+            _, paths, excludes, _ = call.args
+            assert str(parent) in paths
+            assert str(app_a / "cache") not in paths
+            assert str(app_b) in paths
+            assert excludes[0] == "*.tmp"
+            assert excludes[-1] == "/internal/repo"
+            assert set(excludes) == {"*.tmp", f"{app_a}/**/cache", f"{app_a}/**/*.log", "/internal/repo"}
+
+    @pytest.mark.asyncio
+    async def test_invalid_stored_directory_exclusion_fails_before_upload(self, db_path, mock_config):
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute(
+                "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, 1)",
+                ("a", str(mock_config.config_dir), "A", json.dumps(["../outside"])),
+            )
+            await db.commit()
+        with patch("app.services.orchestrator.decrypt_config", return_value={}):
+            orchestrator = make_orchestrator(mock_config)
+            orchestrator._self_backup = AsyncMock()
+            result = await orchestrator.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+        assert result["status"] == "failed"
+        orchestrator.backup_engine.backup.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_directory_filter_cannot_remove_entire_dump_directory(self, db_path, mock_config):
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute(
+                "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, 1)",
+                ("a", str(mock_config.config_dir), "A", json.dumps(["./dumps/"])),
+            )
+            await db.commit()
+        with patch("app.services.orchestrator.decrypt_config", return_value={}):
+            orchestrator = make_orchestrator(mock_config)
+            orchestrator._self_backup = AsyncMock()
+            result = await orchestrator.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+        assert result["status"] == "failed"
+        orchestrator.backup_engine.backup.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_partial_status_on_database_dump_failure(self, db_path, mock_config):
         """A successful upload with failed database dumps should report partial."""
         from app.services.db_dumper import DumpResult
