@@ -1110,6 +1110,7 @@ export const mockApi = {
     DEMO_SETTINGS.docker_mount_exclusions = value;
     return { value };
   },
+  previewDockerMounts: async (_jobId: string) => ({ paths: ['/config/dumps'], additional: [], excludes: [], warnings: ['Demo only: live Docker coverage is unavailable'], automatic: false }),
   scanDockerMounts: async () => ({ container_count: 2, mapping_verified: true, mounts: [
     { type: 'bind', source: '/mnt/user/appdata/example', volume_name: null,
       arkive_path: '/mnt/user/appdata/example', status: 'accessible' as const,

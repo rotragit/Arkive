@@ -10,7 +10,7 @@ describe('Watched directory exclusions', () => {
 		vi.spyOn(api, 'listDirectories').mockResolvedValue({ directories: [existing] });
 		vi.spyOn(api, 'getSettings').mockResolvedValue({ docker_mount_exclusions: '[]' } as any);
 	});
-	afterEach(() => { vi.restoreAllMocks(); });
+	afterEach(() => { vi.restoreAllMocks(); localStorage.removeItem('arkive.mountView'); });
 
 	it('adds a directory with one normalized pattern per line', async () => {
 		const add = vi.spyOn(api, 'addDirectory').mockResolvedValue({ id: 'b' });
@@ -56,6 +56,7 @@ describe('Watched directory exclusions', () => {
 
 	it('shows inaccessible Docker mounts without adding watched directories', async () => {
 		const add = vi.spyOn(api, 'addDirectory');
+		vi.spyOn(api, 'listJobs').mockResolvedValue({ jobs: [] });
 		vi.spyOn(api, 'scanDockerMounts').mockResolvedValue({
 			container_count: 1, mapping_verified: false, mounts: [{
 				type: 'bind', source: '/host/app', volume_name: null, arkive_path: null,
@@ -66,6 +67,7 @@ describe('Watched directory exclusions', () => {
 		render(Directories);
 		await screen.findByText('App A');
 		await fireEvent.click(screen.getByRole('button', { name: 'Scan Docker mounts' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /^List$/ }));
 		await screen.findByText('No verified mount mapping into Arkive');
 		expect(screen.getByText('stopped-app (exited) → /data (rw)')).toBeInTheDocument();
 		expect(add).not.toHaveBeenCalled();
@@ -74,10 +76,11 @@ describe('Watched directory exclusions', () => {
 
 
 describe('Persistent Docker mount exclusions', () => {
-	afterEach(() => { vi.restoreAllMocks(); });
+	afterEach(() => { vi.restoreAllMocks(); localStorage.removeItem('arkive.mountView'); });
 	it('saves an intentional exclusion for an unavailable mount without changing watched directories', async () => {
 		vi.spyOn(api, 'listDirectories').mockResolvedValue({ directories: [] });
 		vi.spyOn(api, 'getSettings').mockResolvedValue({ docker_mount_exclusions: '[]' } as any);
+		vi.spyOn(api, 'listJobs').mockResolvedValue({ jobs: [] });
 		vi.spyOn(api, 'scanDockerMounts').mockResolvedValue({ container_count: 1, mapping_verified: true, mounts: [{
 			type: 'volume', source: '/volumes/hidden/_data', volume_name: 'hidden', arkive_path: null,
 			status: 'unavailable', reason: 'No verified mount mapping', path_kind: null,
@@ -96,5 +99,70 @@ describe('Persistent Docker mount exclusions', () => {
 		}])));
 		await screen.findByText('User policy: Entire mount excluded');
 		expect(add).not.toHaveBeenCalled();
+	});
+});
+
+
+describe('Docker mount coverage views', () => {
+	beforeEach(() => {
+		vi.spyOn(api, 'listDirectories').mockResolvedValue({ directories: [] });
+		vi.spyOn(api, 'getSettings').mockResolvedValue({ automatic_docker_backup: true, docker_mount_exclusions: '[]' } as any);
+		vi.spyOn(api, 'listJobs').mockResolvedValue({ jobs: [
+			{ id: 'full', name: 'Full test', type: 'full' }, { id: 'db', name: 'Database test', type: 'db_dump' }
+		] });
+		vi.spyOn(api, 'scanDockerMounts').mockResolvedValue({ container_count: 2, mapping_verified: true, mounts: [
+			{ type: 'bind', source: '/host/app', volume_name: null, arkive_path: '/data/app', status: 'accessible',
+				reason: 'Root readable', path_kind: 'directory', consumers: [{ container: 'web-app', status: 'running', destination: '/data', read_only: false, is_arkive: false }] },
+			{ type: 'volume', source: '/volumes/hidden/_data', volume_name: 'hidden', arkive_path: null, status: 'unavailable',
+				reason: 'Not mapped', path_kind: null, consumers: [{ container: 'database-app', status: 'exited', destination: '/data', read_only: false, is_arkive: false }] }
+		] });
+	});
+	afterEach(() => { vi.restoreAllMocks(); localStorage.removeItem('arkive.mountView'); });
+
+	it('switches between views, persists selection and combines filters', async () => {
+		const page = render(Directories);
+		await screen.findByText('No saved mount exclusions.');
+		await fireEvent.click(screen.getByRole('button', { name: 'Scan Docker mounts' }));
+		await screen.findByText('Showing 2 of 2 mounts');
+		expect(screen.getByRole('button', { name: 'Mosaic' })).toHaveAttribute('aria-pressed', 'true');
+		await fireEvent.input(screen.getByLabelText('Search mounts'), { target: { value: 'database-app' } });
+		await screen.findByText('Showing 1 of 2 mounts');
+		await fireEvent.change(screen.getByLabelText('Mount type'), { target: { value: 'bind' } });
+		await screen.findByText('No matching mounts.');
+		await fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+		await fireEvent.change(screen.getByLabelText('Policy filter'), { target: { value: 'unmanaged' } });
+		await screen.findByText('Showing 1 of 2 mounts');
+		await fireEvent.click(screen.getByRole('button', { name: 'Table' }));
+		expect(screen.getByRole('table', { name: 'Docker mounts' })).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Edit mount policy for hidden' })).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Edit mount policy for /host/app' })).not.toBeInTheDocument();
+		expect(localStorage.getItem('arkive.mountView')).toBe('table');
+		page.unmount();
+		render(Directories);
+		await screen.findByText('No saved mount exclusions.');
+		await fireEvent.click(screen.getByRole('button', { name: 'Scan Docker mounts' }));
+		await screen.findByRole('table', { name: 'Docker mounts' });
+		expect(screen.getByRole('button', { name: 'Table' })).toHaveAttribute('aria-pressed', 'true');
+		await fireEvent.click(screen.getByRole('button', { name: /^List$/ }));
+		expect(screen.getByText('Root readable')).toBeInTheDocument();
+	});
+
+	it('shows server-selected roots and warnings without running a job', async () => {
+		const plan = vi.spyOn(api, 'previewDockerMounts').mockResolvedValue({ automatic: true,
+			paths: ['/config/dumps', '/data/app'], additional: ['/data/app'], excludes: ['*.log'], warnings: ['Docker mount unavailable: hidden'] });
+		const add = vi.spyOn(api, 'addDirectory');
+		render(Directories);
+		await screen.findByText('No saved mount exclusions.');
+		await fireEvent.click(screen.getByRole('button', { name: 'Scan Docker mounts' }));
+		await screen.findByRole('option', { name: 'Full test' });
+		expect(screen.queryByRole('option', { name: 'Database test' })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview backup selection' }));
+		await screen.findByText('Docker mount unavailable: hidden');
+		expect(screen.getByText('/data/app (automatic)')).toBeInTheDocument();
+		expect(plan).toHaveBeenCalledWith('full');
+		expect(add).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Scan Docker mounts' }));
+		await screen.findByText('Showing 2 of 2 mounts');
+		expect(screen.queryByText('/data/app (automatic)')).not.toBeInTheDocument();
 	});
 });

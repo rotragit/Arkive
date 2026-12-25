@@ -74,3 +74,25 @@ def test_clear_rate_limit_does_not_affect_other_ips():
     clear_rate_limit("1.1.1.1")
     assert "1.1.1.1" not in _failed_attempts
     assert "2.2.2.2" in _failed_attempts
+
+
+def test_read_only_config_decryption_preserves_keyfile(tmp_path):
+    import json
+
+    import pytest
+    from cryptography.fernet import Fernet
+
+    from app.core.security import decrypt_config
+
+    key = Fernet.generate_key()
+    payload = {"path": "/data/repository"}
+    encrypted = "enc:v1:" + Fernet(key).encrypt(json.dumps(payload).encode()).decode()
+    keyfile = tmp_path / ".keyfile"
+    with pytest.raises(FileNotFoundError):
+        decrypt_config(encrypted, str(tmp_path), read_only=True)
+    assert not keyfile.exists()
+    keyfile.write_bytes(key)
+    keyfile.chmod(0o640)
+    assert decrypt_config(encrypted, str(tmp_path), read_only=True) == payload
+    assert keyfile.read_bytes() == key
+    assert keyfile.stat().st_mode & 0o777 == 0o640

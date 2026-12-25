@@ -125,6 +125,23 @@ be inferred from their name; review these and all other mounts before enabling
 any future automatic backup policy. The inventory never enables backup itself.
 
 
+Choose **Mosaic**, **Table** or **List**; the browser remembers your choice. The
+mosaic uses three columns on desktop and adapts to screen size. Search by host
+path, volume, container or policy and combine access, mount-type and policy filters.
+The counters describe discovery and direct saved policies; they do not prove that
+individual files are protected or reflect inherited filters. Policies are active
+only with Automatic Docker Backup enabled.
+
+Select a full/custom job and choose **Preview backup selection** to inspect the
+current planner's selected roots, additional automatic roots, explicit exclusion
+patterns (including internal storage filters) and warnings. Preview is authenticated,
+read-only and uses the same source-selection logic as the real backup. It does not
+run a dump, create or remove exclusion markers, upload data, or validate target
+connectivity. Restic still applies cache tags and exclusion markers during traversal;
+changes to files, settings or mount mappings can affect the real run. Refresh the
+preview after changes and verify a restore before relying on backup coverage.
+
+
 ### Experimental automatic Docker file backups
 
 Enable **Settings → General → Automatic Docker Backup** only after reviewing the

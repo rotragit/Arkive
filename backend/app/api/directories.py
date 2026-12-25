@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from app.core.activity import log_activity
-from app.core.dependencies import get_db, require_auth
+from app.core.dependencies import get_db, get_orchestrator, require_auth
 from app.core.security import decrypt_config
 from app.models.discovery import DirectoryCreate
 from app.services.mount_discovery import scan_mounts
@@ -477,3 +477,40 @@ async def update_mount_policies(body: MountPolicyUpdate, db: aiosqlite.Connectio
         await db.rollback()
         raise
     return {"value": value}
+
+
+@router.get("/docker-mounts/preview/{job_id}")
+async def preview_mount_coverage(
+    job_id: str,
+    db: aiosqlite.Connection = Depends(get_db),
+    orchestrator=Depends(get_orchestrator),
+):
+    """Read-only selection preview; never runs dumps, backup or marker writes."""
+    row = await (await db.execute("SELECT * FROM backup_jobs WHERE id = ?", (job_id,))).fetchone()
+    if row is None:
+        raise HTTPException(404, "Backup job not found")
+    if orchestrator is None:
+        raise HTTPException(503, "Backup planner unavailable")
+    job = dict(row)
+    if (job.get("type") or "full") not in ("full", "custom"):
+        raise HTTPException(400, "Preview is available for full and custom jobs only")
+    try:
+        targets = json.loads(job.get("targets") or "[]")
+        plan = await orchestrator.plan_file_sources(db, job, targets, preview=True)
+        if (
+            not targets
+            and not await (await db.execute("SELECT id FROM storage_targets WHERE enabled = 1 LIMIT 1")).fetchone()
+        ):
+            plan["warnings"].append("No enabled storage targets")
+        for target in targets:
+            if (
+                isinstance(target, str)
+                and not await (await db.execute("SELECT id FROM storage_targets WHERE id = ?", (target,))).fetchone()
+            ):
+                plan["warnings"].append(f"Storage target {target} no longer exists")
+        return plan
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception:
+        logging.getLogger(__name__).exception("File selection preview failed")
+        raise HTTPException(503, "File selection preview failed") from None

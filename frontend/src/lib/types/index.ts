@@ -491,3 +491,11 @@ export interface DockerMountPolicy {
   excluded: boolean;
   exclude_patterns: string[];
 }
+
+export interface MountCoveragePreview {
+  paths: string[];
+  additional: string[];
+  excludes: string[];
+  warnings: string[];
+  automatic: boolean;
+}

@@ -1,6 +1,6 @@
 import { mockApi } from './mock';
 import { handleUnauthorized } from './session';
-import type { DatabaseHealthResponse, DockerMountInventory } from '$lib/types';
+import type { DatabaseHealthResponse, DockerMountInventory, MountCoveragePreview } from '$lib/types';
 
 const BASE_URL = '/api';
 
@@ -147,6 +147,7 @@ const realApi = {
 	addDirectory: (data: any) => request<any>('/directories', { method: 'POST', body: JSON.stringify(data) }),
 	updateDirectory: (id: string, data: any) => request<any>(`/directories/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
 	deleteDirectory: (id: string) => request<any>(`/directories/${id}`, { method: 'DELETE' }),
+	previewDockerMounts: (jobId: string) => request<MountCoveragePreview>(`/directories/docker-mounts/preview/${encodeURIComponent(jobId)}`),
 	scanDockerMounts: () => request<DockerMountInventory>('/directories/docker-mounts'),
 	updateDockerMountPolicies: (expected: string, value: string) => request<{ value: string }>('/directories/docker-mounts/policies', { method: 'PUT', body: JSON.stringify({ expected, value }) }),
 	scanDirectories: () => request<any>('/directories/scan', { method: 'POST' }),

@@ -259,7 +259,7 @@ def encrypt_config(config_dict: dict, config_dir: str | None = None) -> str:
     return f"enc:v1:{encrypted.decode('utf-8')}"
 
 
-def decrypt_config(encrypted_str: str, config_dir: str | None = None) -> dict:
+def decrypt_config(encrypted_str: str, config_dir: str | None = None, *, read_only: bool = False) -> dict:
     """
     Decrypt a config string from storage.
 
@@ -267,10 +267,13 @@ def decrypt_config(encrypted_str: str, config_dir: str | None = None) -> dict:
     Falls back to plain JSON parsing for unencrypted legacy configs.
 
     If config_dir is provided, uses that directory's keyfile. Otherwise uses
-    the default KEYFILE_PATH.
+    the default keyfile path. With read_only, never create, chmod or cache a key.
     """
     if encrypted_str and encrypted_str.startswith("enc:v1:"):
-        if config_dir is not None:
+        if read_only:
+            path = Path(config_dir) / ".keyfile" if config_dir is not None else _resolve_keyfile_path()
+            fernet = Fernet(path.read_bytes().strip())
+        elif config_dir is not None:
             fernet = _load_fernet_from_dir(config_dir)
         else:
             fernet = _get_fernet()

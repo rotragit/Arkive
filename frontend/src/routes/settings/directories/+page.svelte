@@ -1,12 +1,13 @@
 <script lang="ts">
 	import Header from '$lib/components/layout/Header.svelte';
 	import { api } from '$lib/api/client';
-	import type { DockerMountInventory, DockerMountPolicy } from '$lib/types';
+	import type { DockerMountInventory, DockerMountPolicy, MountCoveragePreview } from '$lib/types';
 	import { addToast } from '$lib/stores/app';
 	import { onMount, tick } from 'svelte';
 	import { FolderOpen, Search, Plus, Check, ShieldCheck, ShieldAlert, Shield } from 'lucide-svelte';
 	import FormInput from '$lib/components/ui/FormInput.svelte';
 	import StatusBadge from '$lib/components/shared/StatusBadge.svelte';
+	import MountDetails from './MountDetails.svelte';
 
 	let directories: any[] = [];
 	let suggestions: any[] = [];
@@ -25,18 +26,96 @@
 	let mountError = '';
 	let policies: DockerMountPolicy[] = [];
 	let policyRevision: string | null = null;
+	let automaticEnabled: boolean | null = null;
 	let policyError = '';
 	let editingPolicy: DockerMountPolicy | null = null;
 	let policyExcluded = false;
 	let policyPatterns = '';
 	let policySaving = false;
 
+	const viewOptions = ['grid', 'table', 'list'] as const;
+	type MountView = typeof viewOptions[number];
+	type Mount = DockerMountInventory['mounts'][number];
+	let view: MountView = 'grid';
+	let search = '';
+	let accessFilter = 'all';
+	let typeFilter = 'all';
+	let policyFilter = 'all';
+	let expanded: string[] = [];
+	let jobs: { id: string; name: string; type: string }[] = [];
+	let previewJob = '';
+	let preview: MountCoveragePreview | null = null;
+	let previewError = '';
+	let previewBusy = false;
+	let previewGeneration = 0;
+	function invalidatePreview() { previewGeneration++; preview = null; previewError = ''; previewBusy = false; }
+	async function loadPreviewJobs() {
+		try {
+			const result = await api.listJobs();
+			jobs = (result.items || result.jobs || []).filter((j: any) => ['full', 'custom'].includes(j.type || 'full'));
+			if (!jobs.some(j => j.id === previewJob)) previewJob = jobs[0]?.id || '';
+		} catch (e: any) { jobs = []; previewJob = ''; previewError = e.message || 'Could not load jobs'; }
+	}
+	async function runPreview() {
+		invalidatePreview();
+		const generation = previewGeneration;
+		previewBusy = true;
+		try {
+			const result = await api.previewDockerMounts(previewJob);
+			if (generation === previewGeneration) preview = result;
+		} catch (e: any) {
+			if (generation === previewGeneration) previewError = e.message || 'Preview failed';
+		} finally { if (generation === previewGeneration) previewBusy = false; }
+	}
+	function setView(next: MountView) {
+		view = next;
+		try { localStorage.setItem('arkive.mountView', next); } catch { /* optional preference */ }
+	}
+	function policyFor(mount: Mount, saved: DockerMountPolicy[]) {
+		return saved.find(p => mountKey(p) === mountKey(mount));
+	}
+	function canEdit(mount: Mount) {
+		return mount.status !== 'excluded' && (mount.type === 'bind' || mount.type === 'volume') &&
+			mount.source.startsWith('/') && (mount.type !== 'volume' || !!mount.volume_name);
+	}
+	function mountName(mount: Mount) {
+		return mount.volume_name || mount.source || mount.type;
+	}
+	function policyState(mount: Mount, saved: DockerMountPolicy[]) {
+		if (mount.status === 'excluded') return 'system';
+		const rule = policyFor(mount, saved);
+		return rule?.excluded ? 'user' : mount.status === 'unavailable' ? 'unmanaged' : rule?.exclude_patterns.length ? 'filtered' : 'eligible';
+	}
+	const categories = [
+		{ id: 'eligible', label: 'Accessible, no rule' },
+		{ id: 'filtered', label: 'Partial filters' },
+		{ id: 'user', label: 'User excluded' },
+		{ id: 'system', label: 'System excluded' },
+		{ id: 'unmanaged', label: 'Unavailable, not excluded' }
+	];
+	function stateLabel(state: string) { return categories.find(c => c.id === state)?.label ?? state; }
+	function stateColor(state: string) {
+		return state === 'unmanaged' ? 'text-warning' : state === 'eligible' || state === 'filtered' ? 'text-success' : 'text-text-secondary';
+	}
+	$: rows = (inventory?.mounts || []).map((mount, index) => ({
+		mount, index, state: policyState(mount, policies), policy: policyFor(mount, policies)
+	}));
+	$: visible = rows.filter(({ mount, state, policy }) =>
+		(accessFilter === 'all' || mount.status === accessFilter) &&
+		(typeFilter === 'all' || mount.type === typeFilter) &&
+		(policyFilter === 'all' || state === policyFilter) &&
+		JSON.stringify({ mount, policy }).toLowerCase().includes(search.trim().toLowerCase())
+	);
+	function toggleDetails(key: string) { expanded = expanded.includes(key) ? expanded.filter(k => k !== key) : [...expanded, key]; }
+
 	function mountKey(mount: Pick<DockerMountPolicy, 'type' | 'source' | 'volume_name'> | DockerMountInventory['mounts'][number]): string {
 		return mount.type === 'volume' ? `volume:${mount.volume_name}` : `bind:${mount.source}`;
 	}
 
 	async function loadPolicies() {
+		invalidatePreview();
 		policyRevision = null;
+		automaticEnabled = null;
 		policyError = '';
 		try {
 			const settings = await api.getSettings();
@@ -45,6 +124,7 @@
 			if (!Array.isArray(parsed)) throw new Error('Invalid saved mount policies');
 			policies = parsed;
 			policyRevision = raw;
+			automaticEnabled = settings.automatic_docker_backup === true;
 		} catch (e: any) {
 			policyError = e.message || 'Could not load mount policies';
 		}
@@ -73,6 +153,7 @@
 		}
 		try {
 			const result = await api.updateDockerMountPolicies(policyRevision, JSON.stringify(next));
+			invalidatePreview();
 			policies = JSON.parse(result.value);
 			policyRevision = result.value;
 			editingPolicy = null;
@@ -87,11 +168,14 @@
 
 	async function scanDockerMounts() {
 		if (mountScanning) return;
+		invalidatePreview();
+		expanded = [];
 		mountScanning = true;
 		inventory = null;
 		mountError = '';
 		try {
 			inventory = await api.scanDockerMounts();
+			await loadPreviewJobs();
 		} catch (e: any) {
 			mountError = e.message || 'Docker mount discovery failed';
 		} finally {
@@ -114,6 +198,7 @@
 	}
 
 	onMount(async () => {
+		try { const stored = localStorage.getItem('arkive.mountView'); if (stored === 'grid' || stored === 'table' || stored === 'list') view = stored; } catch { /* optional preference */ }
 		try {
 			const result = await api.listDirectories();
 			directories = result.directories || [];
@@ -143,6 +228,7 @@
 		addingPaths.add(suggestion.path);
 		addingPaths = addingPaths; // trigger reactivity
 		try {
+			invalidatePreview();
 			await api.addDirectory({
 				path: suggestion.path,
 				label: suggestion.label,
@@ -167,6 +253,7 @@
 		addingManual = true;
 		const addedPath = newPath;
 		try {
+			invalidatePreview();
 			await api.addDirectory({
 				path: newPath,
 				label: newLabel || newPath.split('/').pop() || newPath,
@@ -199,6 +286,7 @@
 		savingExcludes = true;
 		try {
 			const patterns = parseExcludes(editExcludes);
+			invalidatePreview();
 			await api.updateDirectory(dir.id, {
 				path: dir.path,
 				label: dir.label ?? dir.path,
@@ -219,6 +307,7 @@
 		if (removingId) return;
 		removingId = id;
 		try {
+			invalidatePreview();
 			await api.deleteDirectory(id);
 			directories = directories.filter(d => d.id !== id);
 			if (editingId === id) editingId = '';
@@ -333,35 +422,135 @@
 		{#if inventory}
 			<p class="text-sm text-text-secondary">{inventory.container_count} containers · {inventory.mounts.length} distinct mounts</p>
 			{#if !inventory.mapping_verified}<p class="text-sm text-text-secondary" role="status">Arkive's own container could not be identified. Host paths cannot be verified.</p>{/if}
-			{#each inventory.mounts as mount}
-				<div class="rounded-lg border border-border p-3 space-y-1">
-					<div class="flex flex-wrap justify-between gap-2">
-						<p class="text-sm font-medium text-text">{mount.volume_name || mount.source || mount.type}</p>
-						<span class="text-xs text-text-secondary">{mount.type} · {mount.status}</span>
-					</div>
-					<p class="text-xs text-text-secondary break-all">Host: {mount.source || 'Not applicable'}</p>
-					<p class="text-xs text-text-secondary break-all">Arkive: {mount.arkive_path || 'Not mapped'}</p>
-					<p class="text-xs text-text-secondary">{mount.reason}</p>
-					{#each policies.filter(p => mountKey(p) === mountKey(mount)) as policy}
-						<p class="text-xs font-medium text-text">User policy: {policy.excluded ? 'Entire mount excluded' : `Exclude ${policy.exclude_patterns.join(', ')}`}</p>
-					{/each}
-					{#if mount.status !== 'excluded' && (mount.type === 'bind' || mount.type === 'volume') && mount.source.startsWith('/') && (mount.type !== 'volume' || mount.volume_name)}
-						<button class="btn-secondary text-xs" disabled={policyRevision === null || policySaving} on:click={() => editMountPolicy(mount)} aria-label={`Edit mount policy for ${mount.volume_name || mount.source}`}>Edit mount policy</button>
-					{/if}
-					{#each mount.consumers as consumer}
-						<p class="text-xs text-text-secondary break-all">{consumer.container} ({consumer.status}) → {consumer.destination} ({consumer.read_only ? 'ro' : 'rw'})</p>
+			<p class="text-xs text-text-secondary">Inventory and direct saved policies, not proof of backup coverage. Inherited filters and job rules are evaluated in the preview below.</p>
+			{#if policyRevision === null}
+				<p class="text-sm text-warning" role="status">Saved policies have not been verified. Counts may be incomplete.</p>
+			{:else if automaticEnabled === false}
+				<p class="text-xs text-warning">Automatic Docker Backup is off. Saved mount policies are not applied to backups.</p>
+			{/if}
+			<div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2">
+				{#each categories as category}
+					<button class="border rounded-lg p-2 text-left {policyFilter === category.id ? 'border-primary bg-primary/10' : 'border-border'}"
+						aria-pressed={policyFilter === category.id}
+						on:click={() => policyFilter = policyFilter === category.id ? 'all' : category.id}>
+						<span class="block text-lg font-semibold {stateColor(category.id)}">{rows.filter(r => r.state === category.id).length}</span>
+						<span class="text-xs text-text-secondary">{category.label}</span>
+					</button>
+				{/each}
+			</div>
+			<div class="flex flex-wrap gap-2 items-center">
+				<input aria-label="Search mounts" placeholder="Search mount, path or container" bind:value={search}
+					class="flex-1 min-w-40 bg-bg-input border border-border rounded p-2 text-sm" />
+				<select aria-label="Access filter" bind:value={accessFilter} class="bg-bg-input border border-border rounded p-2 text-sm">
+					<option value="all">All access states</option>
+					<option value="accessible">Accessible</option>
+					<option value="unavailable">Unavailable</option>
+					<option value="excluded">System excluded</option>
+				</select>
+				<select aria-label="Mount type" bind:value={typeFilter} class="bg-bg-input border border-border rounded p-2 text-sm">
+					<option value="all">All types</option>
+					{#each [...new Set(rows.map(r => r.mount.type))] as type}<option value={type}>{type}</option>{/each}
+				</select>
+				<select aria-label="Policy filter" bind:value={policyFilter} class="bg-bg-input border border-border rounded p-2 text-sm">
+					<option value="all">All policies</option>
+					{#each categories as category}<option value={category.id}>{category.label}</option>{/each}
+				</select>
+				<button class="btn-secondary text-xs" on:click={() => { search = ''; accessFilter = typeFilter = policyFilter = 'all'; }}>Clear filters</button>
+			</div>
+			<div class="flex flex-wrap items-center gap-2">
+				<span class="text-xs text-text-secondary mr-auto" role="status">Showing {visible.length} of {rows.length} mounts</span>
+				{#each viewOptions as option}
+					<button class="btn-secondary text-xs {view === option ? 'border-primary text-primary' : ''}"
+						aria-pressed={view === option} on:click={() => setView(option)}>{option === 'grid' ? 'Mosaic' : option === 'table' ? 'Table' : 'List'}</button>
+				{/each}
+			</div>
+			{#if visible.length === 0}<p class="text-sm text-text-secondary">No matching mounts.</p>{/if}
+			{#if view === 'table'}
+				<div class="overflow-x-auto">
+					<table class="w-full text-left text-sm" aria-label="Docker mounts">
+						<thead><tr class="border-b border-border"><th scope="col" class="p-2">Mount</th><th scope="col" class="p-2">Access</th><th scope="col" class="p-2">Policy</th><th scope="col" class="p-2">Actions</th></tr></thead>
+						<tbody>
+							{#each visible as { mount, state, policy, index } (index)}
+								<tr class="border-b border-border">
+									<td class="p-2 break-all">{mountName(mount)}<p class="text-xs text-text-secondary">{mount.type}</p></td>
+									<td class="p-2">{mount.status}</td>
+									<td class="p-2 {stateColor(state)}">{stateLabel(state)}</td>
+									<td class="p-2"><div class="flex flex-wrap gap-1">
+										<button class="btn-secondary text-xs" aria-label={`Details for ${mountName(mount)}`} aria-expanded={expanded.includes(String(index))} on:click={() => toggleDetails(String(index))}>Details</button>
+										{#if canEdit(mount)}
+											<button class="btn-secondary text-xs" disabled={policyRevision === null || policySaving} on:click={() => editMountPolicy(mount)} aria-label={`Edit mount policy for ${mountName(mount)}`}>Edit</button>
+										{/if}
+									</div></td>
+								</tr>
+								{#if expanded.includes(String(index))}
+									<tr><td colspan="4" class="p-3"><MountDetails {mount} {policy} /></td></tr>
+								{/if}
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{:else}
+				<div class={view === 'grid' ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3' : 'space-y-2'}>
+					{#each visible as { mount, state, policy, index } (index)}
+						<div class="rounded-lg border border-border p-3 space-y-2 min-w-0 flex flex-col">
+							<p class="text-sm font-medium text-text break-all" title={mountName(mount)}>{view === 'list' ? mountName(mount) : mount.volume_name || mount.source.split('/').filter(Boolean).slice(-2).join('/') || mount.type}</p>
+							<p class="text-xs text-text-secondary">{mount.type} · {mount.status}</p>
+							<p class="text-xs font-medium {stateColor(state)}">{stateLabel(state)}</p>
+							{#if view === 'list' || expanded.includes(String(index))}
+								<MountDetails {mount} {policy} />
+							{:else}
+								<p class="text-xs text-text-secondary break-all">{mount.consumers.map(c => c.container).join(', ')}</p>
+								{#if policy}<p class="text-xs break-all">User policy: {policy.excluded ? 'Entire mount excluded' : `Exclude ${policy.exclude_patterns.join(', ')}`}</p>{/if}
+							{/if}
+							<div class="flex flex-wrap gap-2 mt-auto pt-1">
+								{#if view === 'grid'}
+									<button class="btn-secondary text-xs" aria-label={`Details for ${mountName(mount)}`} aria-expanded={expanded.includes(String(index))} on:click={() => toggleDetails(String(index))}>Details</button>
+								{/if}
+								{#if canEdit(mount)}
+									<button class="btn-secondary text-xs" disabled={policyRevision === null || policySaving} on:click={() => editMountPolicy(mount)} aria-label={`Edit mount policy for ${mountName(mount)}`}>Edit mount policy</button>
+								{/if}
+							</div>
+						</div>
 					{/each}
 				</div>
-			{/each}
+			{/if}
+			<div class="border-t border-border pt-3 space-y-2">
+				<h4 class="font-semibold text-text">File selection preview</h4>
+				<p class="text-xs text-text-secondary">Uses the backup planner with current settings. No backup, dump, upload or marker changes. Restic cache tags, exclusion markers, filesystem changes and runtime errors can change the final result; this is not a restore verification.</p>
+				<div class="flex flex-wrap gap-2">
+					<select aria-label="Preview job" bind:value={previewJob} on:change={invalidatePreview} class="bg-bg-input border border-border rounded p-2 text-sm">
+						{#each jobs as job}<option value={job.id}>{job.name}</option>{/each}
+					</select>
+					<button class="btn-secondary" disabled={!previewJob || previewBusy || policySaving || policyRevision === null || addingManual || savingExcludes || removingId !== '' || addingPaths.size > 0} on:click={runPreview}>{previewBusy ? 'Planning...' : 'Preview backup selection'}</button>
+				</div>
+				{#if previewError}<p class="text-danger text-sm" role="alert">{previewError}</p>{/if}
+				{#if preview}
+					<div class="space-y-2 text-sm">
+						<p>Automatic Docker backup: {preview.automatic ? 'On' : 'Off'}</p>
+						<p>{preview.paths.length} selected roots · {preview.additional.length} additional Docker roots</p>
+						{#if preview.warnings.length === 0}<p class="text-success">No source selection warnings.</p>{/if}
+						{#each preview.warnings as warning}<p class="text-warning break-all">{warning}</p>{/each}
+						<details open>
+							<summary>Selected roots</summary>
+							{#each preview.paths as path}<p class="text-xs font-mono break-all">{path}{preview.additional.includes(path) ? ' (automatic)' : ''}</p>{/each}
+						</details>
+						<details>
+							<summary>Explicit exclusion patterns ({preview.excludes.length})</summary>
+							{#each preview.excludes as pattern}<p class="text-xs font-mono break-all">{pattern}</p>{/each}
+						</details>
+					</div>
+				{/if}
+			</div>
 		{/if}
 	</div>
 
 	<div class="card space-y-3">
 		<h3 class="font-semibold text-text">Saved Docker mount exclusions</h3>
-		<p class="text-xs text-text-secondary">Applied only to full and custom backups when Automatic Docker Backup is enabled. Rules also filter manual source paths and known aliases. They do not disable database dumps. Shared sources have one policy; inherited rules are not shown in the inventory above.</p>
+		<p class="text-xs text-text-secondary">Applied only to full and custom backups when Automatic Docker Backup is enabled. Rules also filter manual source paths and known aliases. They do not disable database dumps. Shared sources have one policy; inherited rules are evaluated by the preview, not the inventory counters.</p>
 		{#if policyError}<p class="text-danger text-sm" role="alert">{policyError}</p>{/if}
 		<button class="btn-secondary text-xs" disabled={policySaving} on:click={async () => { editingPolicy = null; await loadPolicies(); }}>Reload saved policies</button>
 		{#if policyRevision !== null && policies.length === 0}<p class="text-sm text-text-secondary">No saved mount exclusions.</p>{/if}
+		<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-2">
 		{#each policies as policy (mountKey(policy))}
 			<div class="border border-border rounded-lg p-2 space-y-1">
 				<p class="text-sm text-text break-all">{policy.volume_name || policy.source}</p>
@@ -369,6 +558,7 @@
 				<button class="btn-secondary text-xs" disabled={policyRevision === null || policySaving} on:click={() => editMountPolicy(policy)} aria-label={`Edit saved policy for ${policy.volume_name || policy.source}`}>Edit saved policy</button>
 			</div>
 		{/each}
+		</div>
 		{#if editingPolicy}
 			<div id="mount-policy-editor" class="border border-border rounded-lg p-3 space-y-3">
 				<p class="text-sm font-medium text-text break-all">Policy: {editingPolicy.volume_name || editingPolicy.source}</p>

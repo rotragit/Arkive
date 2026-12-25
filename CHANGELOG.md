@@ -10,6 +10,7 @@ When a version is tagged, its section here becomes the GitHub release notes
 ## [Unreleased]
 
 ### Added
+- Responsive Docker mount mosaic, table and list views with saved browser preference, search, filters and a read-only job file selection preview using the shared backup planner.
 - Persistent whole-mount and relative Docker exclusions, applied to automatic and manual file sources in opt-in mode, with alias-aware filters and config export/import.
 - Experimental opt-in automatic Docker file backup for full and custom jobs, with fresh mount selection and incomplete-coverage warnings. Disabled by default.
 - Read-only Docker mount inventory in Settings, including stopped containers, shared mounts and verified host-to-Arkive path mapping.

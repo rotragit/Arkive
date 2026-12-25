@@ -1391,12 +1391,23 @@ class TestAutomaticDockerBackup:
         orch.backup_engine.docker_client = docker
         orch._self_backup = AsyncMock()
         orch._internal_excludes = AsyncMock(return_value=[])
+        # The preview uses exactly the same planner as the eventual upload.
+        async with aiosqlite.connect(db_path) as db:
+            db.row_factory = aiosqlite.Row
+            job = dict(await (await db.execute("SELECT * FROM backup_jobs WHERE id = 'job-1'")).fetchone())
+            plan = await orch.plan_file_sources(db, job, [], preview=True)
+        assert plan["automatic"] is True
+        assert plan["additional"] == [str(root / "auto")]
+        assert plan["warnings"] == []
+        orch._self_backup.assert_not_awaited()
+        orch.backup_engine.backup.assert_not_awaited()
         result = await orch.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
         assert result["status"] == "success"
         assert orch.backup_engine.backup.await_count == 2
         for call in orch.backup_engine.backup.await_args_list:
             _, paths, excludes, _ = call.args
-            assert paths == [str(mock_config.dump_dir), str(root / "parent"), str(root / "auto")]
+            assert paths == plan["paths"] == [str(mock_config.dump_dir), str(root / "parent"), str(root / "auto")]
+            assert excludes == plan["excludes"]
             assert str(root / "parent/secret") in excludes
             assert str(root / "auto/**/*.tmp") in excludes
         async with aiosqlite.connect(db_path) as db:
@@ -1408,3 +1419,37 @@ class TestAutomaticDockerBackup:
         assert result["status"] == "failed"
         assert "Cannot enforce Docker mount exclusions" in result["error"]
         orch.backup_engine.backup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_file_selection_preview_does_not_create_storage_markers(db_path, mock_config, tmp_path):
+    from app.services.backup_engine import EXCLUDE_MARKER
+    from app.services.orchestrator import _EXCLUDE_MARKER_TEXT
+
+    orch = make_orchestrator(mock_config)
+    orch.backup_engine.docker_client = None
+    mock_config.restore_dir.mkdir()
+    repository = tmp_path / "target" / "arkive-repo"
+    repository.mkdir(parents=True)
+    old_marker = repository.parent / EXCLUDE_MARKER
+    old_marker.write_text(_EXCLUDE_MARKER_TEXT)
+    async with aiosqlite.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute("UPDATE storage_targets SET config = ?", (json.dumps({"path": str(repository.parent)}),))
+        await db.commit()
+        job = dict(await (await db.execute("SELECT * FROM backup_jobs WHERE id = 'job-1'")).fetchone())
+        plan = await orch.plan_file_sources(db, job, [], preview=True)
+        assert plan["automatic"] is False
+        assert plan["paths"] == [str(mock_config.dump_dir)]
+        assert str(repository) in plan["excludes"]
+        assert str(mock_config.restore_dir) in plan["excludes"]
+        assert old_marker.is_file()
+        assert not (repository / EXCLUDE_MARKER).exists()
+        assert not (mock_config.restore_dir / EXCLUDE_MARKER).exists()
+        assert (await (await db.execute("SELECT count(*) FROM job_runs")).fetchone())[0] == 0
+        actual = await orch._internal_excludes(db)
+        assert actual == plan["excludes"]
+        assert not old_marker.exists()
+        assert (repository / EXCLUDE_MARKER).is_file()
+        assert (mock_config.restore_dir / EXCLUDE_MARKER).is_file()
+    orch.backup_engine.backup.assert_not_awaited()
