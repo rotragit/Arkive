@@ -421,3 +421,24 @@ async def test_invalid_directory_exclusion_does_not_replace_existing_filters(cli
     assert rejected.status_code == 422
     listed = await client.get("/api/directories", headers=headers)
     assert listed.json()["directories"][0]["exclude_patterns"] == ["cache/"]
+
+
+async def test_docker_mount_inventory_requires_auth(client):
+    await do_setup(client)
+    assert (await client.get("/api/directories/docker-mounts")).status_code in (401, 403)
+
+
+async def test_docker_mount_inventory_is_read_only(client):
+    from unittest.mock import Mock
+
+    data = await do_setup(client)
+    headers = auth_headers(data["api_key"])
+    url = "/api/directories/docker-mounts"
+    assert (await client.get(url, headers=headers)).status_code == 503
+    docker = Mock()
+    docker.containers.list.return_value = []
+    client._transport.app.state.docker_client = docker
+    response = await client.get(url, headers=headers)
+    assert response.status_code == 200
+    assert response.json()["mounts"] == []
+    assert (await client.get("/api/directories", headers=headers)).json()["directories"] == []

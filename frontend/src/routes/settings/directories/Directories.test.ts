@@ -52,4 +52,21 @@ describe('Watched directory exclusions', () => {
 		expect(input).toHaveValue('../outside');
 		expect(screen.getByText('Excludes: cache/')).toBeInTheDocument();
 	});
+
+	it('shows inaccessible Docker mounts without adding watched directories', async () => {
+		const add = vi.spyOn(api, 'addDirectory');
+		vi.spyOn(api, 'scanDockerMounts').mockResolvedValue({
+			container_count: 1, mapping_verified: false, mounts: [{
+				type: 'bind', source: '/host/app', volume_name: null, arkive_path: null,
+				status: 'unavailable', reason: 'No verified mount mapping into Arkive', path_kind: null,
+				consumers: [{ container: 'stopped-app', status: 'exited', destination: '/data', read_only: false, is_arkive: false }]
+			}]
+		});
+		render(Directories);
+		await screen.findByText('App A');
+		await fireEvent.click(screen.getByRole('button', { name: 'Scan Docker mounts' }));
+		await screen.findByText('No verified mount mapping into Arkive');
+		expect(screen.getByText('stopped-app (exited) → /data (rw)')).toBeInTheDocument();
+		expect(add).not.toHaveBeenCalled();
+	});
 });

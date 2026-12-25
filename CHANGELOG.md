@@ -10,6 +10,7 @@ When a version is tagged, its section here becomes the GitHub release notes
 ## [Unreleased]
 
 ### Added
+- Read-only Docker mount inventory in Settings, including stopped containers, shared mounts and verified host-to-Arkive path mapping.
 - Support administrator-configured rclone remotes, including pCloud, as storage targets.
 
 ### Fixed
