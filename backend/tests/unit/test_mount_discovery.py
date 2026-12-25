@@ -110,3 +110,24 @@ def test_arkive_only_storage_excluded(monkeypatch, tmp_path):
     result = scan(monkeypatch, [container("arkive", [mount("/host/repo", str(tmp_path / "repo"))])])
     assert result["mounts"][0]["status"] == "excluded"
     assert result["mounts"][0]["consumers"][0]["is_arkive"] is True
+
+
+def test_unavailable_arkive_only_volume_is_excluded(monkeypatch, tmp_path):
+    result = scan(
+        monkeypatch,
+        [
+            container(
+                "arkive",
+                [
+                    mount(
+                        "/var/lib/docker/volumes/own/_data",
+                        str(tmp_path / "missing"),
+                        "volume",
+                        Name="own",
+                    )
+                ],
+            )
+        ],
+    )
+    assert result["mounts"][0]["status"] == "excluded"
+    assert result["mounts"][0]["consumers"][0]["is_arkive"] is True

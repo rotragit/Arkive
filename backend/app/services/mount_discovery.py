@@ -142,7 +142,7 @@ def scan_mounts(docker, protected_paths: list[str]) -> dict:
                 }
             )
     for item in items.values():
-        if item["status"] == "accessible" and all(c["is_arkive"] for c in item["consumers"]):
+        if item["status"] != "excluded" and all(c["is_arkive"] for c in item["consumers"]):
             item["status"] = "excluded"
             item["reason"] = "Used only by Arkive; not an application mount"
     return {
