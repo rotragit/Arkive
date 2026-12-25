@@ -25,6 +25,9 @@ async def test_init_db(db_path):
     expected = [
         "activity_log",
         "backup_jobs",
+        "backup_execution_reports",
+        "backup_snapshot_evidence",
+        "backup_restore_samples",
         "discovered_containers",
         "job_run_databases",
         "job_run_targets",

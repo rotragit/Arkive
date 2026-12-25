@@ -13,6 +13,8 @@
   import type { LogEntry } from '$lib/types';
   import type { BackupStats, BackupTransfer } from '$lib/types';
   import BackupTransferDetails from '$lib/components/shared/BackupTransferDetails.svelte';
+  import ExecutionSelection from './ExecutionSelection.svelte';
+  import type { BackupExecutionReport, BackupSnapshotEvidence, BackupRestoreSample } from '$lib/types';
 
   export let data: { runId: string };
 
@@ -27,6 +29,8 @@
     duration_seconds?: number | null;
     error?: string | null;
     stats?: BackupStats | null;
+    snapshot_evidence?: BackupSnapshotEvidence | null;
+    restore_sample?: BackupRestoreSample | null;
   }
 
   interface RunDatabase {
@@ -51,6 +55,13 @@
   let transfer: BackupTransfer | null = null;
 
   $: targets = (run?.targets ?? []) as RunTarget[];
+  $: report = (run?.execution_report ?? null) as BackupExecutionReport | null;
+  $: pendingTargets = (report?.targets ?? []).filter(t => !targets.some(r => r.target_id === t.id));
+  function matchPaths(expected: string[], observed: string[] | null) {
+    if (!observed) return 'Unavailable';
+    const a = new Set(expected), b = new Set(observed);
+    return a.size === b.size && [...a].every(path => b.has(path)) ? 'Match' : 'Differ';
+  }
   $: databases = (run?.databases ?? []) as RunDatabase[];
   $: dbCounts = {
     success: databases.filter(d => d.status === 'success').length,
@@ -73,10 +84,14 @@
     return '--';
   })();
 
+  let loadSequence = 0;
   async function loadRun() {
+    const sequence = ++loadSequence;
     error = '';
     try {
-      run = (await backupApi.getRun(data.runId)) as any;
+      const loaded = await backupApi.getRun(data.runId);
+      if (sequence !== loadSequence) return;
+      run = loaded as any;
       if (run?.progress) {
         livePhase = run.progress.phase;
         livePercent = run.progress.percent;
@@ -88,6 +103,7 @@
         transfer = null;
       }
     } catch (err: any) {
+      if (sequence !== loadSequence) return;
       error = err.message || 'Failed to load backup run';
     }
     loading = false;
@@ -123,13 +139,18 @@
     sseSubscribe('backup:target_complete', (event) => { if (isThisRun(event)) loadRun(); }),
     sseSubscribe('backup:failed', (event) => { if (isThisRun(event)) refreshAll(); }),
     sseSubscribe('backup:cancelled', (event) => { if (isThisRun(event)) refreshAll(); }),
+    sseSubscribe('verification:completed', () => { void loadRun(); }),
+    sseSubscribe('verification:failed', () => { void loadRun(); }),
   ];
 
   onMount(() => {
     refreshAll();
+    const timer = setInterval(() => { if (!run || run.status === 'running') void loadRun(); }, 5000);
+    return () => clearInterval(timer);
   });
 
   onDestroy(() => {
+    loadSequence++;
     unsubs.forEach((unsub) => unsub());
   });
 
@@ -219,7 +240,7 @@
           <div class="text-sm text-text">{durationDisplay}</div>
         </div>
         <div>
-          <div class="text-xs text-text-muted mb-1">Total Size</div>
+          <div class="text-xs text-text-muted mb-1">Logical bytes processed (all targets)</div>
           <div class="text-sm text-text">{run.total_size_bytes ? formatBytes(run.total_size_bytes) : '--'}</div>
         </div>
       </div>
@@ -249,6 +270,8 @@
         <pre class="text-sm font-mono whitespace-pre-wrap wrap-break-word">{run.error_message}</pre>
       </div>
     {/if}
+
+    <ExecutionSelection {report} status={run.status} />
 
     <!-- Summary -->
     <h2 class="text-sm font-medium text-text">Results</h2>
@@ -282,7 +305,7 @@
       <div class="bg-bg-surface border border-border rounded-lg p-4">
         <div class="text-sm font-medium text-text mb-2">Storage Targets</div>
         <div class="space-y-1 text-sm">
-          <div class="flex justify-between"><span class="text-text-secondary">Uploaded to</span><span class="text-text">{targetsOk} of {targets.length}</span></div>
+          <div class="flex justify-between"><span class="text-text-secondary">Successful targets</span><span class="text-text">{targetsOk} of {report?.targets?.length ?? targets.length}</span></div>
         </div>
       </div>
     </div>
@@ -290,6 +313,7 @@
     <!-- Per-target results -->
     <div class="bg-bg-surface border border-border rounded-lg p-6">
       <h2 class="text-sm font-medium text-text mb-3">Targets</h2>
+      <p class="text-xs text-text-secondary mb-3">Backup results are reported by Restic. Stored data is not network traffic; a recorded sample restore is not a full verification.</p>
       {#if targets.length === 0}
         <p class="text-sm text-text-secondary">
           {run.status === 'running' ? 'No uploads recorded yet.' : 'No uploads were recorded for this run.'}
@@ -304,20 +328,47 @@
                   {#if t.target_provider}<span class="ml-2 text-xs text-text-secondary">{t.target_provider}</span>{/if}
                 </div>
                 <div class="flex items-center gap-3 text-xs text-text-secondary">
-                  {#if t.upload_bytes != null}<span class="font-mono">{formatBytes(t.upload_bytes)} processed</span>{/if}
-                  {#if t.duration_seconds}<span class="font-mono">{formatDuration(t.duration_seconds)}</span>{/if}
+                  {#if t.stats?.total_bytes_processed != null || (t.status === 'success' || t.status === 'partial') && t.upload_bytes != null}<span class="font-mono">{formatBytes(t.stats?.total_bytes_processed ?? t.upload_bytes ?? 0)} logical processed</span>{/if}
+                  {#if t.duration_seconds != null && (report || t.duration_seconds > 0)}<span class="font-mono">{t.duration_seconds < 1 ? '<1s' : formatDuration(Math.round(t.duration_seconds))} target time</span>{/if}
                   {#if t.snapshot_id}<span class="font-mono">snapshot {t.snapshot_id.slice(0, 8)}</span>{/if}
                   <StatusBadge status={t.status} size="sm" />
                 </div>
               </div>
               {#if t.stats}
                 <dl class="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
-                  <div><dt class="text-xs text-text-secondary">Uploaded (stored size)</dt><dd class="text-text">{t.stats.data_added_packed != null ? formatBytes(t.stats.data_added_packed) : 'Unavailable'}</dd></div>
+                  <div><dt class="text-xs text-text-secondary">Packed data added</dt><dd class="text-text">{t.stats.data_added_packed != null ? formatBytes(t.stats.data_added_packed) : 'Unavailable'}</dd></div>
+                  <div><dt class="text-xs text-text-secondary">Data added (unpacked)</dt><dd class="text-text">{t.stats.data_added != null ? formatBytes(t.stats.data_added) : 'Unavailable'}</dd></div>
+                  <div><dt class="text-xs text-text-secondary">Files processed</dt><dd class="text-text">{t.stats.total_files_processed ?? '—'}</dd></div>
                   <div><dt class="text-xs text-text-secondary">New files</dt><dd class="text-text">{t.stats.files_new ?? '—'}</dd></div>
                   <div><dt class="text-xs text-text-secondary">Changed files</dt><dd class="text-text">{t.stats.files_changed ?? '—'}</dd></div>
                   <div><dt class="text-xs text-text-secondary">Unchanged files</dt><dd class="text-text">{t.stats.files_unmodified ?? '—'}</dd></div>
                 </dl>
                 <p class="mt-2 text-xs text-text-secondary">Compared with restic's parent snapshot for this target. Stored size is new data after deduplication and compression, excluding transfer overhead.</p>
+              {/if}
+              {#if t.snapshot_id}
+                <details class="mt-3 text-xs text-text-secondary">
+                  <summary class="cursor-pointer text-text">Snapshot metadata and restore evidence</summary>
+                  {#if t.snapshot_evidence}
+                    <p class="mt-2 break-all">Full snapshot: {t.snapshot_evidence.snapshot_id}</p>
+                    {#if t.snapshot_evidence.tree}<p class="break-all">Tree: {t.snapshot_evidence.tree}</p>{/if}
+                    {#if report}
+                      <p class="mt-2">Selected roots vs snapshot: {matchPaths(report.selection.paths, t.snapshot_evidence.paths)}</p>
+                      <p>Exclusion patterns vs snapshot: {matchPaths(report.selection.excludes, t.snapshot_evidence.excludes)}</p>
+                    {/if}
+                    <p class="mt-2 font-medium">Snapshot roots</p>
+                    {#each t.snapshot_evidence.paths ?? [] as path}<p class="font-mono break-all">{path}</p>{/each}
+                    {#if t.snapshot_evidence.paths === null}<p>Unavailable</p>{/if}
+                    <p class="mt-2 font-medium">Snapshot exclusion patterns</p>
+                    {#each t.snapshot_evidence.excludes ?? [] as pattern}<p class="font-mono break-all">{pattern}</p>{/each}
+                    {#if t.snapshot_evidence.excludes === null}<p>Unavailable</p>{/if}
+                    <p class="mt-2">Metadata only; individual files may be excluded or unreadable.</p>
+                  {:else}<p class="mt-2">Snapshot metadata was not captured for this run.</p>{/if}
+                  {#if t.restore_sample}
+                    <p class="mt-2 text-success">Sample restored and hashed: {formatDateTime(t.restore_sample.checked_at)}</p>
+                    <p class="font-mono break-all">{t.restore_sample.file_path}</p>
+                    <p class="font-mono break-all">SHA-256: {t.restore_sample.sha256}</p>
+                  {:else}<p class="mt-2">No recorded sample restore for this snapshot.</p>{/if}
+                </details>
               {/if}
               {#if t.error}
                 <p class="mt-2 text-xs font-mono whitespace-pre-wrap wrap-break-word {t.status === 'success' ? 'text-text-secondary' : 'text-danger'}">{t.error}</p>
@@ -327,6 +378,15 @@
         </div>
       {/if}
     </div>
+
+    {#if pendingTargets.length}
+      <div class="bg-bg-surface border border-border rounded-lg p-4">
+        <h2 class="text-sm font-medium text-text mb-2">Planned targets without a recorded result</h2>
+        {#each pendingTargets as target}
+          <p class="text-sm text-text-secondary">{target.name || target.id} — {run.status === 'running' ? 'Pending' : 'Not recorded'}</p>
+        {/each}
+      </div>
+    {/if}
 
     <!-- Per-database results -->
     <div class="bg-bg-surface border border-border rounded-lg p-6">

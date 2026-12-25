@@ -26,6 +26,7 @@ from app.models.jobs import BackupJobCreate, BackupJobUpdate
 from app.services.orchestrator import cleanup_stale_backup_lock
 from app.utils.cron import next_fire_times
 from app.utils.cron_validation import validate_cron_expression
+from app.utils.redact import redact_credentials
 
 logger = logging.getLogger("arkive.api.jobs")
 router = APIRouter(prefix="/jobs", tags=["jobs"], dependencies=[Depends(require_auth)])
@@ -57,13 +58,14 @@ def _row_to_job(row: aiosqlite.Row) -> dict:
 async def _enrich_job(db: aiosqlite.Connection, job: dict) -> dict:
     """Add last_run and next_run to a job dict."""
     cursor = await db.execute(
-        "SELECT started_at, status FROM job_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT 1",
+        """SELECT id, started_at, completed_at, status, duration_seconds, error_message
+           FROM job_runs WHERE job_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1""",
         (job["id"],),
     )
     last_run_row = await cursor.fetchone()
-    job["last_run"] = (
-        {"started_at": last_run_row["started_at"], "status": last_run_row["status"]} if last_run_row else None
-    )
+    job["last_run"] = dict(last_run_row) if last_run_row else None
+    if job["last_run"] and job["last_run"]["error_message"]:
+        job["last_run"]["error_message"] = redact_credentials(job["last_run"]["error_message"])
 
     next_run = None
     if job.get("schedule") and job.get("enabled"):
@@ -228,6 +230,13 @@ async def get_run(run_id: str, db: aiosqlite.Connection = Depends(get_db), orche
         raise HTTPException(status_code=404, detail="Run not found")
 
     run = dict(row)
+    cursor = await db.execute("SELECT plan_json FROM backup_execution_reports WHERE run_id = ?", (run_id,))
+    report_row = await cursor.fetchone()
+    run["execution_report"] = json.loads(report_row[0]) if report_row else None
+    report = run["execution_report"]
+    if report:
+        run["job_name"] = report["job_name"]
+        run["job_type"] = report["job_type"]
 
     cursor = await db.execute(
         """SELECT id, container_name, db_type, db_name, dump_size_bytes,
@@ -249,8 +258,29 @@ async def get_run(run_id: str, db: aiosqlite.Connection = Depends(get_db), orche
         (run_id,),
     )
     run["targets"] = [dict(r) for r in await cursor.fetchall()]
+    historical_targets = {t["id"]: t for t in report["targets"]} if report else {}
     for target in run["targets"]:
         target["stats"] = json.loads(target["stats"]) if target["stats"] else None
+        if target["target_id"] in historical_targets:
+            historical = historical_targets[target["target_id"]]
+            target["target_name"] = historical.get("name") or target["target_id"]
+            target["target_provider"] = historical.get("type")
+        cursor = await db.execute(
+            "SELECT metadata_json FROM backup_snapshot_evidence WHERE run_target_id = ?", (target["id"],)
+        )
+        evidence_row = await cursor.fetchone()
+        target["snapshot_evidence"] = json.loads(evidence_row[0]) if evidence_row else None
+        target["restore_sample"] = None
+        full_id = (target["snapshot_evidence"] or {}).get("snapshot_id") or target["snapshot_id"]
+        if full_id:
+            cursor = await db.execute(
+                """SELECT verification_id, checked_at, file_path, sha256 FROM backup_restore_samples
+                   WHERE run_target_id = ? AND snapshot_id = ? ORDER BY checked_at DESC LIMIT 1""",
+                (target["id"], full_id),
+            )
+            sample = await cursor.fetchone()
+            if sample:
+                target["restore_sample"] = dict(sample)
     run["progress"] = orchestrator.run_progress.get(run_id) if orchestrator and run["status"] == "running" else None
 
     return run

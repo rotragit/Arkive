@@ -15,6 +15,7 @@ import hashlib
 import logging
 import os
 import random
+import re
 import shutil
 import tempfile
 import time
@@ -345,7 +346,10 @@ class VerifyEngine:
                 return {"status": "skipped", "reason": "no_snapshots"}
 
             latest = snapshots[-1]
-            snapshot_id = latest.get("short_id", latest.get("id", "")[:8])
+            full_id = latest.get("id", "")
+            snapshot_id = (
+                full_id if re.fullmatch(r"[0-9a-f]{64}", full_id or "") else latest.get("short_id", full_id[:8])
+            )
 
             # List files in snapshot — try root first, then walk into subdirs
             # restic uses "file"/"directory" types (not "dir")
@@ -772,6 +776,32 @@ class VerifyEngine:
                             None,
                         ),
                     )
+                # Only a successful sample with an unambiguous full snapshot ID
+                # is evidence for an individual backup. A repository-level check
+                # alone cannot certify any particular snapshot or its contents.
+                sample_id = restore_test.get("snapshot_id") or ""
+                digest = restore_test.get("sha256") or ""
+                if (
+                    files_passed
+                    and re.fullmatch(r"[0-9a-f]{64}", sample_id)
+                    and re.fullmatch(r"[0-9a-f]{64}", digest)
+                    and restore_test.get("file")
+                ):
+                    cursor = await db.execute(
+                        """SELECT jrt.id FROM job_run_targets jrt
+                           LEFT JOIN backup_snapshot_evidence e ON e.run_target_id = jrt.id
+                           WHERE jrt.target_id = ? AND (jrt.snapshot_id = ? OR e.snapshot_id = ?)""",
+                        (result["target_id"], sample_id, sample_id),
+                    )
+                    # Attach evidence to historical run targets, not mutable
+                    # storage target configuration or verification history.
+                    for row in await cursor.fetchall():
+                        await db.execute(
+                            """INSERT OR REPLACE INTO backup_restore_samples
+                               (run_target_id, verification_id, snapshot_id, checked_at, file_path, sha256)
+                               VALUES (?, ?, ?, ?, ?, ?)""",
+                            (row[0], result["run_id"], sample_id, result["verified_at"], restore_test["file"], digest),
+                        )
                 await db.commit()
                 return True
         except Exception as e:

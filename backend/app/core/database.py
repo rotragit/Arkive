@@ -94,6 +94,34 @@ CREATE TABLE IF NOT EXISTS job_run_targets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_job_run_targets_run_id ON job_run_targets(run_id);
+CREATE INDEX IF NOT EXISTS idx_job_run_targets_target_snapshot ON job_run_targets(target_id, snapshot_id);
+
+-- Immutable file selection captured before the first upload. Older runs have no report.
+CREATE TABLE IF NOT EXISTS backup_execution_reports (
+    run_id TEXT PRIMARY KEY REFERENCES job_runs(id) ON DELETE CASCADE,
+    plan_json TEXT NOT NULL
+);
+
+-- Snapshot metadata observed during the normal post-backup refresh.
+CREATE TABLE IF NOT EXISTS backup_snapshot_evidence (
+    run_target_id INTEGER PRIMARY KEY REFERENCES job_run_targets(id) ON DELETE CASCADE,
+    snapshot_id TEXT NOT NULL,
+    metadata_json TEXT NOT NULL
+);
+
+-- Evidence from the existing sample restore check, not a full snapshot verification.
+CREATE TABLE IF NOT EXISTS backup_restore_samples (
+    run_target_id INTEGER NOT NULL REFERENCES job_run_targets(id) ON DELETE CASCADE,
+    verification_id TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    checked_at TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    PRIMARY KEY (run_target_id, verification_id)
+);
+CREATE INDEX IF NOT EXISTS idx_backup_restore_samples_latest
+    ON backup_restore_samples(run_target_id, checked_at DESC);
+
 
 CREATE TABLE IF NOT EXISTS job_run_databases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

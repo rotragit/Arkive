@@ -10,6 +10,7 @@ When a version is tagged, its section here becomes the GitHub release notes
 ## [Unreleased]
 
 ### Added
+- Historical backup execution reports with frozen source selections, mount decisions, target results, observed snapshot metadata and exact-snapshot sample restore evidence.
 - Responsive Docker mount mosaic, table and list views with saved browser preference, search, filters and a read-only job file selection preview using the shared backup planner.
 - Persistent whole-mount and relative Docker exclusions, applied to automatic and manual file sources in opt-in mode, with alias-aware filters and config export/import.
 - Experimental opt-in automatic Docker file backup for full and custom jobs, with fresh mount selection and incomplete-coverage warnings. Disabled by default.
@@ -17,6 +18,7 @@ When a version is tagged, its section here becomes the GitHub release notes
 - Support administrator-configured rclone remotes, including pCloud, as storage targets.
 
 ### Fixed
+- Refresh Backup Jobs on live events with polling fallback; show last start, completion, duration, next scheduled run and report link. Record actual per-target elapsed time and distinguish logical bytes from packed data added.
 - Apply watched-directory exclusions to file backups, with filters scoped to each source; allow editing them in Settings. Existing saved filters now take effect, so review them before the next backup.
 - Honor `DOCKER_HOST` during startup and Docker client initialization, allowing socket proxies and alternative Unix sockets without the default socket mount.
 

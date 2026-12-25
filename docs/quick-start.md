@@ -164,8 +164,7 @@ explicit-root check understands literal path components, `*`, `?` and `**`;
 unsupported job filter syntax fails the automatic run rather than risking a
 bypass. Ambiguous aliases, cache markers and overlaps with disabled watched
 paths or excluded internal storage are handled conservatively. Watched-directory rows are not rewritten; disabling a watched entry is not a
-recursive opt-out for an already monitored parent. Coverage history is not yet
-implemented.
+recursive opt-out for an already monitored parent. Coverage history is recorded for new runs in the execution report.
 
 For repository safety, all configured targets (even disabled ones) are checked.
 Direct local paths and simple rclone aliases pointing to absolute local paths
@@ -212,3 +211,41 @@ exclude Arkive's dump directory. Do not edit Docker mappings during a backup;
 review rules after host migration, and validate restores before production use.
 Only aliases visible through Docker's inspected mappings are translated; arbitrary
 host-side filesystem aliases are not a supported way to bypass or relocate a rule.
+
+
+### Historical execution reports and live jobs
+
+Open **Settings → Backup Jobs** to see the last start, completion, duration,
+next scheduled run and status. Times are displayed in the browser's local time
+zone. The page refreshes on backup events and periodically as a fallback.
+Use **View execution report** or the backup history to open a run's details.
+
+The report stores the exact file selection used by the run before the first
+upload: manual and automatic roots, omitted roots, Docker decisions and their
+reasons, consumers, saved mount policies, explicit filters and warnings. It does
+not include repository configurations, credentials or Docker environments.
+Database and flash refresh choices and recorded dump outcomes are separate.
+Changes to later settings, names or policies do not rewrite the frozen plan.
+Older runs and executions that stopped before planning have no recorded plan.
+
+Each target shows the outcome returned by Restic, elapsed target operation time
+(including initialization and upload preparation, but not retention), logical
+bytes processed, files processed, and packed/unpacked new repository data when
+reported. The legacy `upload_bytes` and `total_size_bytes` fields retain their
+original logical-byte meanings; the latter sums across targets, not unique
+protected bytes. Packed data added excludes protocol overhead and is not a
+measurement of network traffic. Legacy zero target durations are unknown.
+
+The existing snapshot refresh captures roots, explicit exclusions and tree ID
+when the snapshot ID and both run/job tags match uniquely. A metadata match is
+not a guarantee that every file under a root was readable. A successful sample
+restore and hash is associated only with the exact full snapshot ID; it is not
+full restore verification. If a listing fails or a snapshot has no captured
+sample, the report says so rather than reconstructing evidence from live
+settings. Independent restore tests remain necessary.
+
+New report tables are created idempotently at startup; existing history is not
+backfilled. Reports and snapshot evidence are deleted with their job history.
+As with the existing run results, the self-backup of Arkive's database taken
+before upload cannot contain results of that same upload; later self-backups
+capture earlier completed reports.

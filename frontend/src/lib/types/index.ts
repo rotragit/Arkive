@@ -20,6 +20,8 @@ export interface BackupJob {
   include_flash: boolean;
   created_at: string;
   updated_at: string;
+  last_run?: Pick<JobRun, 'started_at' | 'status'> & Partial<Pick<JobRun, 'id' | 'completed_at' | 'duration_seconds' | 'error_message'>> | null;
+  next_run?: string | null;
 }
 
 // ── Targets ──
@@ -80,6 +82,7 @@ export interface JobRun {
   job_name?: string | null;
   job_type?: 'full' | 'db_dump' | 'flash' | null;
   progress?: BackupProgress | null;
+  execution_report?: BackupExecutionReport | null;
 }
 
 // ── Snapshots ──
@@ -498,4 +501,46 @@ export interface MountCoveragePreview {
   excludes: string[];
   warnings: string[];
   automatic: boolean;
+}
+
+// Historical selection and evidence are separate from live settings.
+export interface BackupExecutionReport {
+  version: number;
+  captured_at: string;
+  job_name: string;
+  job_type: string;
+  refresh_databases: boolean;
+  refresh_flash: boolean;
+  selection: {
+    automatic: boolean;
+    paths: string[];
+    additional: string[];
+    excludes: string[];
+    warnings: string[];
+    roots: { path: string; origin: 'dump_directory' | 'manual' | 'automatic' }[];
+    omitted_roots: { path: string; reason: string }[];
+    mounts: (DockerMountInventory['mounts'][number] & {
+      disposition: string;
+      selection_reason: string;
+      policy?: DockerMountPolicy | null;
+    })[];
+    inventory_status: 'not_requested' | 'unavailable' | 'incomplete' | 'available';
+    mount_policies: DockerMountPolicy[];
+    watched_rules: { path: string; patterns: string[] }[];
+  };
+  targets: { id: string; name?: string; type?: string }[];
+}
+
+export interface BackupSnapshotEvidence {
+  snapshot_id: string;
+  tree: string | null;
+  paths: string[] | null;
+  excludes: string[] | null;
+}
+
+export interface BackupRestoreSample {
+  verification_id: string;
+  checked_at: string;
+  file_path: string;
+  sha256: string;
 }

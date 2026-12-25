@@ -473,3 +473,82 @@ async def test_get_job_history(jobs_authed_client):
     assert "items" in data
     assert "total" in data
     assert "has_more" in data
+
+
+async def test_historical_report_and_last_run_fields(client):
+    import aiosqlite
+
+    api_key = await setup_auth(client)
+    headers = auth_headers(api_key)
+    job = (await client.get("/api/jobs", headers=headers)).json()["items"][0]
+    job_id = job["id"]
+    db_path = client._transport.app.state.config.db_path
+    report = {
+        "version": 1,
+        "job_name": "Original job",
+        "job_type": "full",
+        "selection": {"paths": ["/data"]},
+        "targets": [{"id": "target-old", "name": "Original target", "type": "local"}],
+    }
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("UPDATE backup_jobs SET name = 'Renamed job' WHERE id = ?", (job_id,))
+        await db.execute(
+            """INSERT INTO job_runs (id, job_id, status, started_at, completed_at, duration_seconds, error_message)
+               VALUES ('report-run', ?, 'partial', '2026-12-25T21:00:00Z', '2026-12-25T21:00:32Z', 32, 'Test warning')""",
+            (job_id,),
+        )
+        await db.execute("INSERT INTO backup_execution_reports VALUES (?, ?)", ("report-run", json.dumps(report)))
+        cursor = await db.execute(
+            """INSERT INTO job_run_targets (run_id, target_id, status, snapshot_id, duration_seconds)
+               VALUES ('report-run', 'target-old', 'success', ?, 1.25)""",
+            ("a" * 64,),
+        )
+        target_row_id = cursor.lastrowid
+        await db.execute(
+            "INSERT INTO backup_snapshot_evidence VALUES (?, ?, ?)",
+            (
+                target_row_id,
+                "a" * 64,
+                json.dumps(
+                    {
+                        "snapshot_id": "a" * 64,
+                        "tree": None,
+                        "paths": ["/data"],
+                        "excludes": None,
+                    }
+                ),
+            ),
+        )
+        await db.execute(
+            "INSERT INTO backup_restore_samples VALUES (?, ?, ?, ?, ?, ?)",
+            (target_row_id, "sample-other", "b" * 64, "2026-12-25T21:02:00Z", "/data/other", "c" * 64),
+        )
+        await db.commit()
+    job = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+    assert job["last_run"] == {
+        "id": "report-run",
+        "status": "partial",
+        "started_at": "2026-12-25T21:00:00Z",
+        "completed_at": "2026-12-25T21:00:32Z",
+        "duration_seconds": 32,
+        "error_message": "Test warning",
+    }
+    response = await client.get("/api/jobs/runs/report-run", headers=headers)
+    assert response.status_code == 200
+    run = response.json()
+    assert run["execution_report"] == report
+    assert run["job_name"] == "Original job"
+    assert run["targets"][0]["target_name"] == "Original target"
+    assert run["targets"][0]["snapshot_evidence"]["paths"] == ["/data"]
+    assert run["targets"][0]["restore_sample"] is None
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            "INSERT INTO backup_restore_samples VALUES (?, ?, ?, ?, ?, ?)",
+            (target_row_id, "sample-same", "a" * 64, "2026-12-25T21:03:00Z", "/data/file", "c" * 64),
+        )
+        await db.execute("INSERT INTO job_runs (id, job_id, status) VALUES ('old-run', ?, 'success')", (job_id,))
+        await db.commit()
+    run = (await client.get("/api/jobs/runs/report-run", headers=headers)).json()
+    assert run["targets"][0]["restore_sample"]["file_path"] == "/data/file"
+    assert (await client.get("/api/jobs/runs/old-run", headers=headers)).json()["execution_report"] is None
+    assert (await client.get("/api/jobs/runs/report-run")).status_code in (401, 403)

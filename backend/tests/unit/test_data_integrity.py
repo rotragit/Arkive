@@ -1412,6 +1412,31 @@ class TestAutomaticDockerBackup:
             assert str(root / "auto/**/*.tmp") in excludes
         async with aiosqlite.connect(db_path) as db:
             assert (await (await db.execute("SELECT count(*) FROM watched_directories")).fetchone())[0] == 2
+        # Persist the exact shared plan and keep it even if the rules change later.
+        async with aiosqlite.connect(db_path) as db:
+            row = await (
+                await db.execute("SELECT plan_json FROM backup_execution_reports WHERE run_id = ?", (result["run_id"],))
+            ).fetchone()
+            report = json.loads(row[0])
+            assert report["selection"] == plan
+            assert report["targets"] == [
+                {"id": "target-1", "name": "Local Test", "type": "local"},
+                {"id": "target-2", "name": "Second", "type": "local"},
+            ]
+            dispositions = {m["source"]: m["disposition"] for m in plan["mounts"]}
+            assert dispositions["/host/apps/parent"] == "under_manual_root"
+            assert dispositions["/host/apps/parent/secret"] == "excluded"
+            assert dispositions["/unavailable"] == "excluded"
+            assert dispositions["/host/apps/auto"] == "automatic_root"
+            assert report["selection"]["mount_policies"] == policies
+            assert report["selection"]["roots"][-1]["origin"] == "automatic"
+            assert {r["path"] for r in report["selection"]["omitted_roots"]} == {str(root / "parent/secret")}
+            await db.execute("UPDATE settings SET value = '[]' WHERE key = 'docker_mount_exclusions'")
+            unchanged = await (
+                await db.execute("SELECT plan_json FROM backup_execution_reports WHERE run_id = ?", (result["run_id"],))
+            ).fetchone()
+            assert unchanged[0] == row[0]
+            await db.rollback()
         # A later discovery outage must not silently run manual parents without policies.
         orch.backup_engine.backup.reset_mock()
         docker.containers.list.side_effect = RuntimeError("offline")
@@ -1453,3 +1478,56 @@ async def test_file_selection_preview_does_not_create_storage_markers(db_path, m
         assert (repository / EXCLUDE_MARKER).is_file()
         assert (mock_config.restore_dir / EXCLUDE_MARKER).is_file()
     orch.backup_engine.backup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_execution_report_records_target_time_and_observed_snapshot(db_path, mock_config):
+    orch = make_orchestrator(mock_config)
+    orch._self_backup = AsyncMock()
+    snap_id = "a" * 64
+    run_id = "report01"
+
+    async def backup(*args, **kwargs):
+        import asyncio
+
+        await asyncio.sleep(0.03)
+        return {
+            "status": "success",
+            "snapshot_id": snap_id,
+            "total_bytes_processed": 1024,
+            "stats": {"total_bytes_processed": 1024, "data_added_packed": 100},
+        }
+
+    orch.backup_engine.backup.side_effect = backup
+    orch.backup_engine.snapshots.return_value = [
+        {
+            "id": snap_id,
+            "short_id": snap_id[:8],
+            "time": "2026-12-25T21:00:00Z",
+            "tags": ["job:job-1", f"run:{run_id}"],
+            "paths": [str(mock_config.dump_dir)],
+            "excludes": [],
+            "tree": "b" * 64,
+            "size": 1024,
+        }
+    ]
+    result = await orch.run_backup("job-1", skip_databases=True, skip_flash=True, run_id=run_id)
+    assert result["status"] == "success"
+    async with aiosqlite.connect(db_path) as db:
+        row = await (
+            await db.execute(
+                "SELECT id, duration_seconds, upload_bytes, stats FROM job_run_targets WHERE run_id = ?", (run_id,)
+            )
+        ).fetchone()
+        assert row[1] >= 0.02
+        assert row[2] == 1024  # legacy field still means logical processed bytes
+        assert json.loads(row[3])["data_added_packed"] == 100
+        evidence = await (
+            await db.execute("SELECT metadata_json FROM backup_snapshot_evidence WHERE run_target_id = ?", (row[0],))
+        ).fetchone()
+        assert json.loads(evidence[0]) == {
+            "snapshot_id": snap_id,
+            "tree": "b" * 64,
+            "paths": [str(mock_config.dump_dir)],
+            "excludes": [],
+        }

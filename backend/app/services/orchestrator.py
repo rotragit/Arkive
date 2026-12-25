@@ -40,6 +40,7 @@ from app.services.db_exclusions import excluded_identities
 from app.services.db_exclusions import identity as db_identity
 from app.services.discovery import DiscoveryEngine
 from app.services.discovery_persistence import persist_discovery_results
+from app.services.execution_report import snapshot_evidence
 from app.services.flash_backup import FlashBackup
 from app.services.lock_manager import (
     BackupLockManager,
@@ -47,13 +48,14 @@ from app.services.lock_manager import (
 )
 from app.services.mount_discovery import scan_mounts
 from app.services.mount_policies import SETTING as MOUNT_POLICY_SETTING
-from app.services.mount_policies import apply_policies, parse_policies
+from app.services.mount_policies import apply_policies, parse_policies, policy_identity
 from app.services.mysql_accounts import ACCOUNTS_DB_NAME, ACCOUNTS_KIND
 from app.services.notifier import Notifier
 from app.services.repo_paths import build_repo_path
 from app.services.retention import read_retention_settings
 from app.utils.directory_excludes import filter_explicit_sources, scoped_directory_excludes
 from app.utils.mounts import host_path_for
+from app.utils.redact import redact_credentials
 
 logger = logging.getLogger("arkive.orchestrator")
 
@@ -710,6 +712,38 @@ class BackupOrchestrator:
                 excludes = plan["excludes"]
                 warnings.extend(plan["warnings"])
                 excludes.extend(await self._internal_excludes(db))
+                # Freeze the actual selection and target labels, not live settings or credentials.
+                planned_targets = []
+                for target in targets_json:
+                    if isinstance(target, str):
+                        row = await (
+                            await db.execute("SELECT id, name, type FROM storage_targets WHERE id = ?", (target,))
+                        ).fetchone()
+                        planned_targets.append(dict(row) if row else {"id": target})
+                    else:
+                        planned_targets.append({key: target.get(key) for key in ("id", "name", "type")})
+                # Record missing targets alongside source warnings in the frozen plan.
+                if not targets_json:
+                    plan["warnings"].append("No enabled storage targets")
+                for target in planned_targets:
+                    if not target.get("type"):
+                        plan["warnings"].append(f"Storage target {target['id']} no longer exists")
+                report = {
+                    "version": 1,
+                    "captured_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "job_name": job.get("name"),
+                    "job_type": job_type,
+                    "selection": plan,
+                    "targets": planned_targets,
+                    "refresh_databases": include_databases,
+                    "refresh_flash": include_flash,
+                }
+                # No target configuration, environment, commands or raw Docker inspect data.
+                await db.execute(
+                    "INSERT INTO backup_execution_reports (run_id, plan_json) VALUES (?, ?)",
+                    (run_id, json.dumps(report)),
+                )
+                await db.commit()
                 tags = [f"job:{job_id}", f"run:{run_id}"]
 
                 for target in targets_json:
@@ -726,6 +760,7 @@ class BackupOrchestrator:
                             warnings.append(f"storage target {target} no longer exists")
                             continue
 
+                    target_started = time.monotonic()
                     upload_phase = f"uploading:{target.get('name', target.get('id', ''))}"
                     await self._update_progress(run_id, upload_phase)
 
@@ -742,26 +777,38 @@ class BackupOrchestrator:
                                 "Could not write rclone config for %s: %s", target.get("name", target.get("id", "")), e
                             )
 
-                    # Init repo if needed
-                    await self.backup_engine.init_repo(target)
-
-                    result = await self.backup_engine.backup(
-                        target,
-                        backup_paths,
-                        excludes,
-                        tags,
-                        cancel_check=lambda rid=run_id: self._is_cancelled(rid),
-                        progress_callback=on_progress,
-                    )
-
-                    if result.get("status") == "cancelled":
-                        return await self._cancel(run_id)
+                    # Record target failures even if init/backup raises, preserving the
+                    # existing run-level exception handling.
+                    try:
+                        await self.backup_engine.init_repo(target)
+                        result = await self.backup_engine.backup(
+                            target,
+                            backup_paths,
+                            excludes,
+                            tags,
+                            cancel_check=lambda rid=run_id: self._is_cancelled(rid),
+                            progress_callback=on_progress,
+                        )
+                    except Exception as exc:
+                        await db.execute(
+                            """INSERT INTO job_run_targets
+                               (run_id, target_id, status, duration_seconds, error)
+                               VALUES (?, ?, 'failed', ?, ?)""",
+                            (
+                                run_id,
+                                target.get("id", ""),
+                                round(time.monotonic() - target_started, 3),
+                                f"Target operation raised {type(exc).__name__}; see run error",
+                            ),
+                        )
+                        await db.commit()
+                        raise
 
                     # Record target result
                     upload_bytes = result.get("total_bytes_processed", 0)
                     total_bytes += upload_bytes
                     target_status = result.get("status", "failed")
-                    target_error = result.get("error") or result.get("output") or ""
+                    target_error = redact_credentials(result.get("error") or result.get("output") or "")
                     target_name = target.get("name", target.get("id", "unknown"))
                     if target_status == "partial":
                         # Snapshot was written but some files could not be read.
@@ -772,8 +819,8 @@ class BackupOrchestrator:
                         else:
                             target_failures.append(target_name)
                     await db.execute(
-                        """INSERT INTO job_run_targets (run_id, target_id, status, snapshot_id, upload_bytes, error, stats)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        """INSERT INTO job_run_targets (run_id, target_id, status, snapshot_id, upload_bytes, error, stats, duration_seconds)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             run_id,
                             target.get("id", ""),
@@ -782,12 +829,15 @@ class BackupOrchestrator:
                             upload_bytes,
                             target_error or None,
                             json.dumps(result["stats"]) if result.get("stats") is not None else None,
+                            round(time.monotonic() - target_started, 3),
                         ),
                     )
                     await db.commit()
                     await self.event_bus.publish(
                         "backup:target_complete", {"run_id": run_id, "target_id": target.get("id", "")}
                     )
+                    if target_status == "cancelled":
+                        return await self._cancel(run_id)
                     if target_status in ("success", "partial"):
                         resolved_targets.append(target)
 
@@ -821,6 +871,19 @@ class BackupOrchestrator:
                     try:
                         snapshots = await self.backup_engine.snapshots(target)
                         target_id = target.get("id", "")
+                        # The existing listing also supplies evidence for the run's
+                        # own snapshot. Never infer that a planned path was read.
+                        cursor = await db.execute(
+                            "SELECT id, snapshot_id FROM job_run_targets WHERE run_id = ? AND target_id = ?",
+                            (run_id, target_id),
+                        )
+                        for target_row in await cursor.fetchall():
+                            evidence = snapshot_evidence(snapshots, target_row["snapshot_id"], job_id, run_id)
+                            if evidence is not None:
+                                await db.execute(
+                                    "INSERT INTO backup_snapshot_evidence (run_target_id, snapshot_id, metadata_json) VALUES (?, ?, ?)",
+                                    (target_row["id"], evidence["snapshot_id"], json.dumps(evidence)),
+                                )
                         # Collect current snapshot short IDs from restic
                         current_ids = set()
                         for snap in snapshots:
@@ -1167,6 +1230,7 @@ class BackupOrchestrator:
             watched_rules.append((row["path"], patterns))
         # Explicit targets bypass restic's filters; do not re-add a
         # subtree that an enabled watched directory excludes.
+        initial_paths = list(backup_paths)
         backup_paths = filter_explicit_sources(backup_paths, watched_rules)
         if str(self.config.dump_dir) not in backup_paths:
             raise ValueError("Watched directory exclusions cover Arkive's own dump directory")
@@ -1181,9 +1245,20 @@ class BackupOrchestrator:
         excludes = json.loads(job.get("exclude_patterns", "[]"))
         automatic = (job.get("type") or "full") in AUTO_JOB_TYPES and await self._automatic_enabled(db)
         additional = []
+        decisions = []
+        applied_policies = []
+        inventory_state = {"status": "not_requested"}
         if automatic:
             backup_paths, additional, coverage_warnings, policy_excludes = await self._automatic_sources(
-                db, backup_paths, watched_rules, excludes, targets, preview=preview
+                db,
+                backup_paths,
+                watched_rules,
+                excludes,
+                targets,
+                preview=preview,
+                decisions=decisions,
+                applied_policies=applied_policies,
+                inventory_state=inventory_state,
             )
             backup_paths.extend(additional)
             excludes.extend(policy_excludes)
@@ -1199,6 +1274,26 @@ class BackupOrchestrator:
             "excludes": excludes,
             "warnings": warnings,
             "automatic": automatic,
+            "mounts": decisions,
+            "inventory_status": inventory_state["status"],
+            "mount_policies": applied_policies,
+            "watched_rules": [{"path": path, "patterns": patterns} for path, patterns in watched_rules],
+            "roots": [
+                {
+                    "path": path,
+                    "origin": "dump_directory"
+                    if path == str(self.config.dump_dir)
+                    else "automatic"
+                    if path in additional
+                    else "manual",
+                }
+                for path in backup_paths
+            ],
+            "omitted_roots": [
+                {"path": path, "reason": "Missing path" if path in missing_paths else "Excluded by source selection"}
+                for path in initial_paths
+                if path not in backup_paths
+            ],
         }
 
     async def _automatic_enabled(self, db) -> bool:
@@ -1213,12 +1308,26 @@ class BackupOrchestrator:
         return row[0] == "true"
 
     async def _automatic_sources(
-        self, db, paths, watched_rules, job_excludes, targets, *, preview: bool = False
+        self,
+        db,
+        paths,
+        watched_rules,
+        job_excludes,
+        targets,
+        *,
+        preview: bool = False,
+        decisions=None,
+        applied_policies=None,
+        inventory_state=None,
     ) -> tuple[list[str], list[str], list[str], list[str]]:
         """Resolve once per file backup, before uploading to any target."""
         cursor = await db.execute("SELECT value FROM settings WHERE key = ?", (MOUNT_POLICY_SETTING,))
         row = await cursor.fetchone()
         policies = parse_policies(row[0] if row is not None else "[]")
+        if applied_policies is not None:
+            applied_policies.extend(policies)
+        if inventory_state is not None:
+            inventory_state["status"] = "unavailable"
         docker = getattr(self.backup_engine, "docker_client", None)
         # Inspect all configured repositories, including disabled targets: they
         # may still contain historical snapshots and must never be re-ingested.
@@ -1245,6 +1354,8 @@ class BackupOrchestrator:
             if policies:
                 raise ValueError("Cannot enforce Docker mount exclusions: Docker discovery failed") from None
             return paths, [], ["Docker mount discovery failed; automatic sources were not selected"], []
+        if inventory_state is not None:
+            inventory_state["status"] = "available" if inventory["mapping_verified"] else "incomplete"
         cursor = await db.execute("SELECT path FROM watched_directories WHERE enabled = 0")
         disabled = [row[0] for row in await cursor.fetchall()]
         original_path_count = len(paths)
@@ -1261,8 +1372,21 @@ class BackupOrchestrator:
                 len(policy_excludes),
             )
         additional, warnings = await asyncio.to_thread(
-            select_sources, inventory, paths, watched_rules, disabled, job_excludes, protected, local_repos
+            select_sources,
+            inventory,
+            paths,
+            watched_rules,
+            disabled,
+            job_excludes,
+            protected,
+            local_repos,
+            decisions=decisions,
         )
+        if decisions is not None:
+            by_identity = {policy_identity(policy): policy for policy in policies}
+            for item in decisions:
+                if item["type"] in ("bind", "volume"):
+                    item["policy"] = by_identity.get(policy_identity(item))
         return paths, additional, warnings, policy_excludes
 
     async def _internal_excludes(self, db, *, prepare_markers: bool = True) -> list[str]:

@@ -717,3 +717,45 @@ class TestResultStorage:
             result = await verify_engine.verify_target(target)
 
         assert len(result["run_id"]) == 32  # uuid4().hex is 32 chars
+
+
+@pytest.mark.asyncio
+async def test_sample_evidence_requires_full_snapshot_id(verify_engine, mock_config):
+    await _insert_target(mock_config.db_path, "t1", "Local", "local")
+    async with aiosqlite.connect(mock_config.db_path) as db:
+        await db.execute("INSERT INTO backup_jobs (id, name, schedule) VALUES ('j1', 'Test', '0 2 * * *')")
+        await db.execute("INSERT INTO job_runs (id, job_id) VALUES ('r1', 'j1')")
+        cursor = await db.execute(
+            "INSERT INTO job_run_targets (run_id, target_id, status, snapshot_id) VALUES ('r1', 't1', 'success', ?)",
+            ("a" * 64,),
+        )
+        row_id = cursor.lastrowid
+        await db.commit()
+    sample = {
+        "run_id": "sample-long",
+        "target_id": "t1",
+        "status": "passed",
+        "trust_score": 100,
+        "verified_at": "2026-12-25T21:00:00Z",
+        "restic_check": {"status": "success"},
+        "restore_test": {
+            "status": "success",
+            "snapshot_id": "a" * 64,
+            "file": "/data/document.txt",
+            "sha256": "c" * 64,
+        },
+    }
+    assert await verify_engine._store_result(sample)
+    assert await verify_engine._store_result(
+        {**sample, "run_id": "sample-short", "restore_test": {**sample["restore_test"], "snapshot_id": "aaaaaaaa"}}
+    )
+    assert await verify_engine._store_result(
+        {**sample, "run_id": "sample-other", "restore_test": {**sample["restore_test"], "snapshot_id": "b" * 64}}
+    )
+    async with aiosqlite.connect(mock_config.db_path) as db:
+        rows = await (
+            await db.execute(
+                "SELECT run_target_id, verification_id, snapshot_id, file_path, sha256 FROM backup_restore_samples"
+            )
+        ).fetchall()
+    assert rows == [(row_id, "sample-long", "a" * 64, "/data/document.txt", "c" * 64)]

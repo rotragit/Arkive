@@ -166,13 +166,22 @@ def select_sources(
     job_excludes: list[str],
     protected_paths: list[str],
     repository_paths: list[str],
+    *,
+    decisions: list[dict] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return only additional sources and warnings, without changing manual sources.
 
     A missing/ambiguous mapping is never treated as proof of coverage. Do not
     add aliases that could bypass path-scoped filters or an excluded subtree.
     """
+
+    def record(item, disposition, reason):
+        if decisions is not None:
+            decisions.append({**item, "disposition": disposition, "selection_reason": reason})
+
     if not inventory["mapping_verified"]:
+        for item in inventory["mounts"]:
+            record(item, "not_selected", "Arkive mapping not verified")
         validate_manual_storage(manual_paths, repository_paths)
         return [], ["Docker mount discovery incomplete: Arkive's own mount mapping could not be verified"]
 
@@ -201,26 +210,33 @@ def select_sources(
         if item["status"] == "excluded":
             if item["reason"].startswith("Overlaps Arkive") and any(not c["is_arkive"] for c in item["consumers"]):
                 warnings.append(f"Docker application mount overlaps Arkive storage: {source}")
+            record(item, "excluded", item["reason"])
             continue
         if item["status"] != "accessible" or not item["arkive_path"]:
             warnings.append(f"Docker mount unavailable: {source} ({item['reason']})")
+            record(item, "unavailable", item["reason"])
             continue
         path = _absolute(item["arkive_path"])
         host = _absolute(source)
         if _host_path(path, mappings) != host:
             warnings.append(f"Docker mount mapping changed or is ambiguous: {source}")
+            record(item, "not_selected", "Mount mapping changed or ambiguous")
             continue
         if any(_overlap(path, p) for p in protected) or any(_overlap(host, p) for p in protected_hosts):
             warnings.append(f"Docker mount overlaps Arkive storage: {source}")
+            record(item, "not_selected", "Overlaps Arkive storage")
             continue
         if any(_under(p, host) for p in excluded_sources):
             warnings.append(f"Docker mount contains excluded storage: {source}")
+            record(item, "not_selected", "Contains excluded storage")
             continue
         # Already covered by a manual path in the same namespace. The manual
         # filters must continue to control that path, not an explicit new root.
         if any(_under(path, p) for p in manual):
+            record(item, "under_manual_root", "Under a selected manual root; filters still apply")
             continue
         if not filter_explicit_sources([path], watched_rules) or _glob_excluded(path, filters):
+            record(item, "excluded", "Watched directory or job exclusion")
             continue
         if _has_marker(path, ".arkive-exclude") or any(
             other["status"] == "excluded"
@@ -229,9 +245,11 @@ def select_sources(
             and _under(host, _absolute(other["source"]))
             for other in inventory["mounts"]
         ):
+            record(item, "excluded", "Arkive exclusion marker")
             continue
         if _has_marker(path, "CACHEDIR.TAG"):
             warnings.append(f"Docker mount is under a cache tag; review before adding it: {source}")
+            record(item, "not_selected", "Cache tag present")
             continue
         # Disabled watched directories are not silently re-enabled. If an
         # automatic parent would cover one, defer that mount until reviewed.
@@ -240,12 +258,14 @@ def select_sources(
             for p in disabled
         ):
             warnings.append(f"Docker mount overlaps a disabled watched directory: {source}")
+            record(item, "not_selected", "Overlaps disabled watched directory")
             continue
         if any(
             not _overlap(path, p) and (other := _host_path(p, mappings)) is not None and _overlap(host, other)
             for p in alias_paths
         ) or any(os.path.realpath(p) != p and _overlap(path, os.path.realpath(p)) for p in manual + rule_paths):
             warnings.append(f"Docker mount aliases a manual source; review its exclusions: {source}")
+            record(item, "not_selected", "Manual source alias needs review")
             continue
         if filters and any(
             _overlap(host, h)
@@ -256,11 +276,15 @@ def select_sources(
             for h, d in mappings
         ):
             warnings.append(f"Docker mount has aliases; cannot safely apply existing job exclusions: {source}")
+            record(item, "not_selected", "Aliases prevent safe job exclusions")
             continue
         if any(_under(path, p) for p, _ in candidates):
+            record(item, "under_automatic_root", "Under another selected automatic root; filters still apply")
             continue
         if any(_overlap(host, other) for _, other in candidates):
             warnings.append(f"Docker mount has an overlapping source under another path: {source}")
+            record(item, "not_selected", "Overlapping source under another path")
             continue
         candidates.append((path, host))
+        record(item, "automatic_root", "Selected as additional Docker root")
     return [path for path, _ in candidates], warnings
