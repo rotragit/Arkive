@@ -1180,6 +1180,17 @@ class TestAutomaticDockerBackup:
         async with aiosqlite.connect(db_path) as db:
             if setting is not None:
                 await db.execute("INSERT INTO settings (key, value) VALUES ('automatic_docker_backup', ?)", (setting,))
+            # Saved policies must not alter disabled automatic mode or other job types.
+            policy = {
+                "type": "bind",
+                "source": "/host/app",
+                "volume_name": None,
+                "excluded": True,
+                "exclude_patterns": [],
+            }
+            await db.execute(
+                "INSERT INTO settings (key, value) VALUES ('docker_mount_exclusions', ?)", (json.dumps([policy]),)
+            )
             await db.execute("UPDATE backup_jobs SET type = ? WHERE id = 'job-1'", (job_type,))
             await db.commit()
         orchestrator = make_orchestrator(mock_config)
@@ -1303,3 +1314,97 @@ class TestAutomaticDockerBackup:
         assert "unsupported rclone backend" in result["error"]
         scan.assert_not_called()
         orchestrator.backup_engine.backup.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_persistent_mount_exclusions_filter_manual_and_auto_sources(
+        self, db_path, mock_config, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from app.services import mount_discovery
+
+        root = tmp_path / "apps"
+        (root / "parent/secret").mkdir(parents=True)
+        (root / "parent/keep").mkdir()
+        (root / "auto").mkdir()
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        mock_config.config_dir = config_dir
+        mock_config.dump_dir = config_dir / "dumps"
+        mock_config.dump_dir.mkdir()
+        mock_config.rclone_config = config_dir / "rclone.conf"
+        mock_config.restore_dir = config_dir / "restores"
+
+        def container(name, mounts):
+            return SimpleNamespace(id=name, name=name, status="running", attrs={"Mounts": mounts})
+
+        def mount(source, destination):
+            return {"Type": "bind", "Source": str(source), "Destination": str(destination)}
+
+        docker = MagicMock()
+        docker.containers.list.return_value = [
+            container("arkive", [mount("/host/apps", root)]),
+            container(
+                "app",
+                [
+                    mount("/host/apps/parent", "/data"),
+                    mount("/host/apps/parent/secret", "/secret"),
+                    mount("/host/apps/auto", "/auto"),
+                    mount("/unavailable", "/external"),
+                ],
+            ),
+        ]
+        monkeypatch.setattr(mount_discovery, "own_container_id", lambda: "arkive")
+
+        def policy(source, excluded, patterns):
+            return {
+                "type": "bind",
+                "source": source,
+                "volume_name": None,
+                "excluded": excluded,
+                "exclude_patterns": patterns,
+            }
+
+        policies = [
+            policy("/host/apps/parent/secret", True, []),
+            policy("/unavailable", True, []),
+            policy("/host/apps/auto", False, ["*.tmp"]),
+        ]
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute("INSERT INTO settings (key, value) VALUES ('automatic_docker_backup', 'true')")
+            await db.execute(
+                "INSERT INTO settings (key, value) VALUES ('docker_mount_exclusions', ?)", (json.dumps(policies),)
+            )
+            await db.execute(
+                "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, 1)",
+                ("parent", str(root / "parent"), "Parent", "[]"),
+            )
+            await db.execute(
+                "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, 1)",
+                ("secret", str(root / "parent/secret"), "Secret", "[]"),
+            )
+            await db.execute(
+                "INSERT INTO storage_targets (id, name, type, enabled, config) VALUES ('target-2', 'Second', 'local', 1, '{}')"
+            )
+            await db.commit()
+        orch = make_orchestrator(mock_config)
+        orch.backup_engine.docker_client = docker
+        orch._self_backup = AsyncMock()
+        orch._internal_excludes = AsyncMock(return_value=[])
+        result = await orch.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+        assert result["status"] == "success"
+        assert orch.backup_engine.backup.await_count == 2
+        for call in orch.backup_engine.backup.await_args_list:
+            _, paths, excludes, _ = call.args
+            assert paths == [str(mock_config.dump_dir), str(root / "parent"), str(root / "auto")]
+            assert str(root / "parent/secret") in excludes
+            assert str(root / "auto/**/*.tmp") in excludes
+        async with aiosqlite.connect(db_path) as db:
+            assert (await (await db.execute("SELECT count(*) FROM watched_directories")).fetchone())[0] == 2
+        # A later discovery outage must not silently run manual parents without policies.
+        orch.backup_engine.backup.reset_mock()
+        docker.containers.list.side_effect = RuntimeError("offline")
+        result = await orch.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+        assert result["status"] == "failed"
+        assert "Cannot enforce Docker mount exclusions" in result["error"]
+        orch.backup_engine.backup.assert_not_awaited()

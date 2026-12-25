@@ -215,7 +215,7 @@
         on:change={(e) => (automaticDockerBackup = e.detail.checked)}
       />
       <p class="text-xs text-text-secondary mt-2">
-        Review Docker Mount Discovery and storage targets before enabling. Raw file backups do not guarantee database consistency. Per-mount opt-out controls are not yet available.
+        Review Docker Mount Discovery and storage targets before enabling. Raw file backups do not guarantee database consistency. Configure persistent mount exclusions in Settings → Directories. These policies also filter manual paths during automatic full and custom backups.
       </p>
     </SectionCard>
 

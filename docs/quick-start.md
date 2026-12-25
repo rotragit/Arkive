@@ -146,10 +146,9 @@ Existing watched-directory filters and positive job filters are retained. The
 explicit-root check understands literal path components, `*`, `?` and `**`;
 unsupported job filter syntax fails the automatic run rather than risking a
 bypass. Ambiguous aliases, cache markers and overlaps with disabled watched
-paths or excluded internal storage are handled conservatively. Existing manual
-sources are not rewritten; disabling a watched entry is not a recursive opt-out
-for an already monitored parent. Persistent per-mount opt-out controls and
-coverage history are not implemented in this increment.
+paths or excluded internal storage are handled conservatively. Watched-directory rows are not rewritten; disabling a watched entry is not a
+recursive opt-out for an already monitored parent. Coverage history is not yet
+implemented.
 
 For repository safety, all configured targets (even disabled ones) are checked.
 Direct local paths and simple rclone aliases pointing to absolute local paths
@@ -163,3 +162,36 @@ check, not a proof against arbitrary filesystem or Docker changes during a run.
 Do not enable on production until a representative restore is verified. Generic
 file backups are not database-consistency guarantees. Changing the set of source
 paths may create additional restic retention groups; retention rules are unchanged.
+
+
+### Persistent Docker mount exclusions
+
+In **Settings → Directories**, scan Docker mounts and select **Edit mount policy**
+for an application mount. Choose **Exclude entire mount** or enter relative
+exclusion patterns (one per line, using the watched-directory syntax). Whole-mount
+exclusion takes precedence. Saving an empty rule or removing the policy allows
+inclusion again. Saved rules remain editable even when a container disappears.
+The discovery status remains an accessibility assessment, not a coverage claim.
+
+Policies apply only to full/custom file backups when Automatic Docker Backup is
+on. They also filter explicitly configured manual sources and traversal through
+parent directories, using all verified Docker host-to-Arkive mappings. A mount
+excluded intentionally does not itself make the job partial. A separate source
+that remains unavailable still makes the job partial. Rules do not disable native
+database dumps, and do not retroactively erase data from older snapshots.
+
+Bind rules identify the normalized Docker host path; volume rules identify the
+Docker volume name, with the last saved host source as fallback when that volume
+is absent from the container inventory. An anonymous replacement volume has a
+new identity. Rules affect shared sources across all their consumers. Multiple
+applicable exclusion rules are combined, never used to re-include files.
+
+The rules are stored in the existing settings database and included in config
+export/import. An invalid imported rule is rejected before settings are changed.
+Concurrent edits in the mount editor require a reload rather than overwriting
+another administrator's changes. With rules configured, unavailable discovery or
+unverified own mappings fail the automatic job before upload. A policy cannot
+exclude Arkive's dump directory. Do not edit Docker mappings during a backup;
+review rules after host migration, and validate restores before production use.
+Only aliases visible through Docker's inspected mappings are translated; arbitrary
+host-side filesystem aliases are not a supported way to bypass or relocate a rule.

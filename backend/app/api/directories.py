@@ -8,12 +8,15 @@ import uuid
 
 import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 
 from app.core.activity import log_activity
 from app.core.dependencies import get_db, require_auth
 from app.core.security import decrypt_config
 from app.models.discovery import DirectoryCreate
 from app.services.mount_discovery import scan_mounts
+from app.services.mount_policies import SETTING as MOUNT_POLICY_SETTING
+from app.services.mount_policies import parse_policies
 from app.services.repo_paths import build_repo_path
 
 router = APIRouter(prefix="/directories", tags=["directories"], dependencies=[Depends(require_auth)])
@@ -441,3 +444,36 @@ async def docker_mounts(request: Request, db: aiosqlite.Connection = Depends(get
     except Exception:
         logging.getLogger(__name__).exception("Docker mount inventory failed")
         raise HTTPException(503, "Docker mount inventory failed; no complete inventory is available") from None
+
+
+class MountPolicyUpdate(BaseModel):
+    expected: str
+    value: str
+
+
+@router.put("/docker-mounts/policies")
+async def update_mount_policies(body: MountPolicyUpdate, db: aiosqlite.Connection = Depends(get_db)):
+    """Replace the saved policy list only if the editor's revision is current."""
+    try:
+        value = json.dumps(parse_policies(body.value), ensure_ascii=True)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, f"Invalid Docker mount exclusions: {exc}") from exc
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        cursor = await db.execute("SELECT value FROM settings WHERE key = ?", (MOUNT_POLICY_SETTING,))
+        row = await cursor.fetchone()
+        current = row[0] if row is not None else "[]"
+        if current != body.expected:
+            raise HTTPException(409, "Mount policies changed; reload them before saving")
+        await db.execute(
+            """INSERT INTO settings (key, value, encrypted, updated_at)
+               VALUES (?, ?, 0, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, encrypted = 0,
+                   updated_at = excluded.updated_at""",
+            (MOUNT_POLICY_SETTING, value),
+        )
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise
+    return {"value": value}

@@ -392,6 +392,7 @@ const DEMO_CONTAINERS = {
 const DEMO_SETTINGS = {
   backup_timeout_minutes: 60,
   automatic_docker_backup: false,
+  docker_mount_exclusions: '[]',
   encryption_password_set: true,
   api_key_set: true,
   server_name: 'tower',
@@ -1102,6 +1103,12 @@ export const mockApi = {
     await delay();
     DEMO_DIRECTORIES.directories = DEMO_DIRECTORIES.directories.filter(d => d.id !== id);
     return { success: true };
+  },
+  updateDockerMountPolicies: async (expected: string, value: string) => {
+    await delay();
+    if (expected !== DEMO_SETTINGS.docker_mount_exclusions) throw new Error('Mount policies changed; reload them before saving');
+    DEMO_SETTINGS.docker_mount_exclusions = value;
+    return { value };
   },
   scanDockerMounts: async () => ({ container_count: 2, mapping_verified: true, mounts: [
     { type: 'bind', source: '/mnt/user/appdata/example', volume_name: null,

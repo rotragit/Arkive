@@ -1,9 +1,9 @@
 <script lang="ts">
 	import Header from '$lib/components/layout/Header.svelte';
 	import { api } from '$lib/api/client';
-	import type { DockerMountInventory } from '$lib/types';
+	import type { DockerMountInventory, DockerMountPolicy } from '$lib/types';
 	import { addToast } from '$lib/stores/app';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { FolderOpen, Search, Plus, Check, ShieldCheck, ShieldAlert, Shield } from 'lucide-svelte';
 	import FormInput from '$lib/components/ui/FormInput.svelte';
 	import StatusBadge from '$lib/components/shared/StatusBadge.svelte';
@@ -23,6 +23,67 @@
 	let inventory: DockerMountInventory | null = null;
 	let mountScanning = false;
 	let mountError = '';
+	let policies: DockerMountPolicy[] = [];
+	let policyRevision: string | null = null;
+	let policyError = '';
+	let editingPolicy: DockerMountPolicy | null = null;
+	let policyExcluded = false;
+	let policyPatterns = '';
+	let policySaving = false;
+
+	function mountKey(mount: Pick<DockerMountPolicy, 'type' | 'source' | 'volume_name'> | DockerMountInventory['mounts'][number]): string {
+		return mount.type === 'volume' ? `volume:${mount.volume_name}` : `bind:${mount.source}`;
+	}
+
+	async function loadPolicies() {
+		policyRevision = null;
+		policyError = '';
+		try {
+			const settings = await api.getSettings();
+			const raw = settings.docker_mount_exclusions ?? '[]';
+			const parsed = JSON.parse(raw);
+			if (!Array.isArray(parsed)) throw new Error('Invalid saved mount policies');
+			policies = parsed;
+			policyRevision = raw;
+		} catch (e: any) {
+			policyError = e.message || 'Could not load mount policies';
+		}
+	}
+
+	async function editMountPolicy(mount: DockerMountInventory['mounts'][number] | DockerMountPolicy) {
+		if (policyRevision === null || policySaving || (mount.type !== 'bind' && mount.type !== 'volume')) return;
+		const saved = policies.find(p => mountKey(p) === mountKey(mount));
+		editingPolicy = { type: mount.type, source: mount.source, volume_name: mount.type === 'volume' ? mount.volume_name : null,
+			excluded: saved?.excluded ?? false, exclude_patterns: saved?.exclude_patterns ?? [] };
+		policyExcluded = editingPolicy.excluded;
+		policyPatterns = editingPolicy.exclude_patterns.join('\n');
+		policyError = '';
+		await tick();
+		document.getElementById('mount-policy-editor')?.scrollIntoView?.({ block: 'nearest' });
+	}
+
+	async function saveMountPolicy(remove = false) {
+		if (!editingPolicy || policyRevision === null || policySaving) return;
+		policySaving = true;
+		policyError = '';
+		const next = policies.filter(p => mountKey(p) !== mountKey(editingPolicy!));
+		const patterns = parseExcludes(policyPatterns);
+		if (!remove && (policyExcluded || patterns.length)) {
+			next.push({ ...editingPolicy, excluded: policyExcluded, exclude_patterns: patterns });
+		}
+		try {
+			const result = await api.updateDockerMountPolicies(policyRevision, JSON.stringify(next));
+			policies = JSON.parse(result.value);
+			policyRevision = result.value;
+			editingPolicy = null;
+			addToast({ type: 'success', message: 'Mount policy saved' });
+		} catch (e: any) {
+			policyError = e.message || 'Could not save mount policy';
+		} finally {
+			policySaving = false;
+		}
+	}
+
 
 	async function scanDockerMounts() {
 		if (mountScanning) return;
@@ -61,6 +122,7 @@
 			error = e.message || 'Failed to load directories';
 		}
 		loading = false;
+		await loadPolicies();
 	});
 
 	async function scanForSuggestions() {
@@ -256,14 +318,14 @@
 		{/if}
 	</div>
 
-	<!-- Docker mount inventory: deliberately read-only. -->
+	<!-- Docker mount inventory and persistent opt-out policies. -->
 	<div class="card space-y-3">
 		<div class="flex items-center justify-between gap-3">
 			<div>
 				<h3 class="font-semibold text-text">Docker Mount Discovery</h3>
 				<p class="text-xs text-text-secondary mt-1">Inventory of running and stopped containers. Discovery does not enable backups.</p>
 			</div>
-			<button on:click={scanDockerMounts} disabled={mountScanning} class="btn-primary shrink-0 disabled:opacity-50">
+			<button on:click={scanDockerMounts} disabled={mountScanning || policySaving} class="btn-primary shrink-0 disabled:opacity-50">
 				{mountScanning ? 'Scanning...' : 'Scan Docker mounts'}
 			</button>
 		</div>
@@ -280,11 +342,46 @@
 					<p class="text-xs text-text-secondary break-all">Host: {mount.source || 'Not applicable'}</p>
 					<p class="text-xs text-text-secondary break-all">Arkive: {mount.arkive_path || 'Not mapped'}</p>
 					<p class="text-xs text-text-secondary">{mount.reason}</p>
+					{#each policies.filter(p => mountKey(p) === mountKey(mount)) as policy}
+						<p class="text-xs font-medium text-text">User policy: {policy.excluded ? 'Entire mount excluded' : `Exclude ${policy.exclude_patterns.join(', ')}`}</p>
+					{/each}
+					{#if mount.status !== 'excluded' && (mount.type === 'bind' || mount.type === 'volume') && mount.source.startsWith('/') && (mount.type !== 'volume' || mount.volume_name)}
+						<button class="btn-secondary text-xs" disabled={policyRevision === null || policySaving} on:click={() => editMountPolicy(mount)} aria-label={`Edit mount policy for ${mount.volume_name || mount.source}`}>Edit mount policy</button>
+					{/if}
 					{#each mount.consumers as consumer}
 						<p class="text-xs text-text-secondary break-all">{consumer.container} ({consumer.status}) → {consumer.destination} ({consumer.read_only ? 'ro' : 'rw'})</p>
 					{/each}
 				</div>
 			{/each}
+		{/if}
+	</div>
+
+	<div class="card space-y-3">
+		<h3 class="font-semibold text-text">Saved Docker mount exclusions</h3>
+		<p class="text-xs text-text-secondary">Applied only to full and custom backups when Automatic Docker Backup is enabled. Rules also filter manual source paths and known aliases. They do not disable database dumps. Shared sources have one policy; inherited rules are not shown in the inventory above.</p>
+		{#if policyError}<p class="text-danger text-sm" role="alert">{policyError}</p>{/if}
+		<button class="btn-secondary text-xs" disabled={policySaving} on:click={async () => { editingPolicy = null; await loadPolicies(); }}>Reload saved policies</button>
+		{#if policyRevision !== null && policies.length === 0}<p class="text-sm text-text-secondary">No saved mount exclusions.</p>{/if}
+		{#each policies as policy (mountKey(policy))}
+			<div class="border border-border rounded-lg p-2 space-y-1">
+				<p class="text-sm text-text break-all">{policy.volume_name || policy.source}</p>
+				<p class="text-xs text-text-secondary">{policy.excluded ? 'Entire mount excluded' : policy.exclude_patterns.join(', ')}</p>
+				<button class="btn-secondary text-xs" disabled={policyRevision === null || policySaving} on:click={() => editMountPolicy(policy)} aria-label={`Edit saved policy for ${policy.volume_name || policy.source}`}>Edit saved policy</button>
+			</div>
+		{/each}
+		{#if editingPolicy}
+			<div id="mount-policy-editor" class="border border-border rounded-lg p-3 space-y-3">
+				<p class="text-sm font-medium text-text break-all">Policy: {editingPolicy.volume_name || editingPolicy.source}</p>
+				<label class="flex items-center gap-2 text-sm text-text"><input type="checkbox" bind:checked={policyExcluded} disabled={policySaving} /> Exclude entire mount</label>
+				<label class="block text-sm text-text" for="mount-policy-patterns">Mount exclusion patterns (one per line)</label>
+				<textarea id="mount-policy-patterns" class="w-full rounded-lg border border-border bg-bg-surface px-3 py-2 text-sm text-text font-mono" rows="3" bind:value={policyPatterns} disabled={policySaving} placeholder="*.log"></textarea>
+				<p class="text-xs text-text-secondary">Relative to this mount. Use the same pattern syntax as watched directories. A whole-mount exclusion takes precedence.</p>
+				<div class="flex flex-wrap gap-2">
+					<button class="btn-primary" disabled={policySaving || policyRevision === null} on:click={() => saveMountPolicy()}>Save mount policy</button>
+					<button class="btn-secondary" disabled={policySaving || policyRevision === null} on:click={() => saveMountPolicy(true)}>Remove policy (allow inclusion)</button>
+					<button class="btn-secondary" disabled={policySaving} on:click={() => { editingPolicy = null; }}>Cancel</button>
+				</div>
+			</div>
 		{/if}
 	</div>
 

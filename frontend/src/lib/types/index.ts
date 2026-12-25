@@ -483,3 +483,11 @@ export interface DockerMountInventory {
     consumers: { container: string; status: string; destination: string; read_only: boolean; is_arkive: boolean }[];
   }[];
 }
+
+export interface DockerMountPolicy {
+  type: 'bind' | 'volume';
+  source: string;
+  volume_name: string | null;
+  excluded: boolean;
+  exclude_patterns: string[];
+}

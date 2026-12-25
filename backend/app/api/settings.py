@@ -22,6 +22,8 @@ from app.core.activity import log_activity
 from app.core.dependencies import get_cloud_manager, get_config, get_db, get_event_bus, require_auth
 from app.core.security import decrypt_config, decrypt_value, encrypt_config, encrypt_value, is_encrypted
 from app.services.freshness import ping_heartbeat
+from app.services.mount_policies import SETTING as MOUNT_POLICY_SETTING
+from app.services.mount_policies import parse_policies
 from app.services.recovery_kit import build_recovery_kit
 from app.services.settings_store import DEFAULTS, get_setting, set_setting
 from app.utils.cron import next_fire_times, schedule_problem
@@ -84,6 +86,11 @@ def _validate_setting_value(key: str, value) -> str:
     Raises HTTPException(422) on invalid input. Shared by single/bulk update and
     config import so all write paths apply the same rules.
     """
+    if key == MOUNT_POLICY_SETTING:
+        try:
+            return json.dumps(parse_policies(value), ensure_ascii=True)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(422, f"Invalid Docker mount exclusions: {exc}") from exc
     if value is None:
         value = ""
     if isinstance(value, bool):
@@ -229,6 +236,7 @@ async def get_settings(db: aiosqlite.Connection = Depends(get_db)):
             values, "backup_timeout_minutes", int(DEFAULTS["backup_timeout_minutes"])
         ),
         "automatic_docker_backup": values.get("automatic_docker_backup", "false") == "true",
+        MOUNT_POLICY_SETTING: values.get(MOUNT_POLICY_SETTING, "[]"),
         "heartbeat_url": values.get("heartbeat_url", DEFAULTS["heartbeat_url"]),
         "stale_backup_hours": _int_setting(values, "stale_backup_hours", 0),
         "dump_compression": values.get("dump_compression", DEFAULTS["dump_compression"]),
@@ -284,6 +292,7 @@ WRITABLE_SETTINGS = {
     "bandwidth_limit",
     "backup_timeout_minutes",
     "automatic_docker_backup",
+    MOUNT_POLICY_SETTING,
     "heartbeat_url",
     "stale_backup_hours",
     "dump_compression",
@@ -851,6 +860,13 @@ async def import_config(
             raise HTTPException(
                 422, f"Invalid watched directory exclusions for {directory.get('path')!r}: {exc}"
             ) from exc
+
+    # Invalid mount policies must not be silently skipped during import.
+    policy_settings = [s for s in _section("settings") if s.get("key") == MOUNT_POLICY_SETTING]
+    if len(policy_settings) > 1 or any(s.get("encrypted") for s in policy_settings):
+        raise HTTPException(422, "Invalid or duplicate Docker mount exclusion setting")
+    for setting in policy_settings:
+        _validate_setting_value(MOUNT_POLICY_SETTING, setting.get("value"))
 
     # --- Settings ---
     for setting in _section("settings"):

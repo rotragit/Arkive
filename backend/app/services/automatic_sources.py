@@ -12,6 +12,7 @@ from app.utils.directory_excludes import _matches_prefix, filter_explicit_source
 
 SETTING = "automatic_docker_backup"
 AUTO_JOB_TYPES = {"full", "custom"}
+USER_EXCLUDED_REASON = "Excluded by user mount policy"
 # These are direct network backends, not wrappers around a local filesystem.
 NETWORK_REMOTE_TYPES = {"pcloud", "b2", "s3", "drive", "dropbox", "sftp", "onedrive", "webdav", "azureblob"}
 
@@ -191,7 +192,7 @@ def select_sources(
     excluded_sources = [
         _absolute(item["source"])
         for item in inventory["mounts"]
-        if item["status"] == "excluded" and item["source"].startswith("/")
+        if item["status"] == "excluded" and item["reason"] != USER_EXCLUDED_REASON and item["source"].startswith("/")
     ]
     # Stable ordering: select parents before children, independent of Docker
     # API order. Never remove an existing manual path or its filters.

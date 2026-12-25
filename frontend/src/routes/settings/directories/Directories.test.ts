@@ -8,6 +8,7 @@ const existing = { id: 'a', path: '/data/app-a', label: 'App A', enabled: false,
 describe('Watched directory exclusions', () => {
 	beforeEach(() => {
 		vi.spyOn(api, 'listDirectories').mockResolvedValue({ directories: [existing] });
+		vi.spyOn(api, 'getSettings').mockResolvedValue({ docker_mount_exclusions: '[]' } as any);
 	});
 	afterEach(() => { vi.restoreAllMocks(); });
 
@@ -67,6 +68,33 @@ describe('Watched directory exclusions', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Scan Docker mounts' }));
 		await screen.findByText('No verified mount mapping into Arkive');
 		expect(screen.getByText('stopped-app (exited) → /data (rw)')).toBeInTheDocument();
+		expect(add).not.toHaveBeenCalled();
+	});
+});
+
+
+describe('Persistent Docker mount exclusions', () => {
+	afterEach(() => { vi.restoreAllMocks(); });
+	it('saves an intentional exclusion for an unavailable mount without changing watched directories', async () => {
+		vi.spyOn(api, 'listDirectories').mockResolvedValue({ directories: [] });
+		vi.spyOn(api, 'getSettings').mockResolvedValue({ docker_mount_exclusions: '[]' } as any);
+		vi.spyOn(api, 'scanDockerMounts').mockResolvedValue({ container_count: 1, mapping_verified: true, mounts: [{
+			type: 'volume', source: '/volumes/hidden/_data', volume_name: 'hidden', arkive_path: null,
+			status: 'unavailable', reason: 'No verified mount mapping', path_kind: null,
+			consumers: [{ container: 'app', status: 'running', destination: '/data', read_only: false, is_arkive: false }]
+		}] });
+		const save = vi.spyOn(api, 'updateDockerMountPolicies').mockImplementation(async (_revision, value) => ({ value }));
+		const add = vi.spyOn(api, 'addDirectory');
+		render(Directories);
+		await screen.findByText('No saved mount exclusions.');
+		await fireEvent.click(screen.getByRole('button', { name: 'Scan Docker mounts' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit mount policy for hidden' }));
+		await fireEvent.click(screen.getByLabelText('Exclude entire mount'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Save mount policy' }));
+		await waitFor(() => expect(save).toHaveBeenCalledWith('[]', JSON.stringify([{
+			type: 'volume', source: '/volumes/hidden/_data', volume_name: 'hidden', excluded: true, exclude_patterns: []
+		}])));
+		await screen.findByText('User policy: Entire mount excluded');
 		expect(add).not.toHaveBeenCalled();
 	});
 });

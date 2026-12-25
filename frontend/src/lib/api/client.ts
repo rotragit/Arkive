@@ -148,6 +148,7 @@ const realApi = {
 	updateDirectory: (id: string, data: any) => request<any>(`/directories/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
 	deleteDirectory: (id: string) => request<any>(`/directories/${id}`, { method: 'DELETE' }),
 	scanDockerMounts: () => request<DockerMountInventory>('/directories/docker-mounts'),
+	updateDockerMountPolicies: (expected: string, value: string) => request<{ value: string }>('/directories/docker-mounts/policies', { method: 'PUT', body: JSON.stringify({ expected, value }) }),
 	scanDirectories: () => request<any>('/directories/scan', { method: 'POST' }),
 	getLogs: (lines?: number) => request<any>(`/logs${lines ? `?lines=${lines}` : ''}`),
 	clearLogs: () => request<any>('/logs', { method: 'DELETE' }),
