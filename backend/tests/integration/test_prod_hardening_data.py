@@ -16,15 +16,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiosqlite
-import pytest
 import yaml
 
 from app.core.config import ArkiveConfig
 from app.core.security import decrypt_config
 from app.services.cloud_manager import CloudManager
 from tests.conftest import auth_headers, do_setup
-
-pytestmark = pytest.mark.asyncio
 
 
 def _app(client):
