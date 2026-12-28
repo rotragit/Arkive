@@ -7,6 +7,14 @@
 - **Logs page**, or `/config/logs/arkive.log` (`/mnt/user/appdata/arkive/logs/arkive.log` on the host). Logs are JSON lines, rotated at 20 MB with 10 files kept. `docker logs Arkive` shows the same output plus anything printed before Arkive could open its log file.
 - **`GET /api/status`** with your API key. Its `checks` section reports the database, the scheduler, disk space on `/config` and the restic and rclone binaries.
 
+## Restic reports a repository lock
+
+A successful restore can leave a residual lock if the storage backend rejects
+its removal. Exit code 11 on a later check means the lock could not be acquired;
+it does not prove corruption or that the lock is stale. See
+[Restic known limitations](restic-known-limitations.md) for diagnosis and safe
+recovery precautions before attempting an unlock.
+
 ## A run ends as `partial`
 
 `partial` means the run finished but something was missed. Usually a snapshot was still written to at least one target, but not always: when the job had no storage target to upload to (none is enabled, or the targets it lists don't exist), the run is `partial` and nothing was uploaded. Read the message before you rely on a `partial` run as a restore point. The run's message, `Backup completed with problems (...)` or `Backup completed with failures (...)`, lists every problem, separated by semicolons. A run that is `partial` every time usually means configuration drift, such as a watched directory that no longer exists or a target that was disabled.

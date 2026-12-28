@@ -24,3 +24,23 @@ Verify integrity checks the recorded snapshots for the run. Verify snapshot sele
 ## Operational notes
 
 Backup, manual and periodic verification share Arkive's backup/restore lock; integrated verification reuses the already held lock. Verification subprocesses have the existing Restic timeouts (up to one hour for restore/check). Full reads of very large repositories may require future configurable timeouts. New tables are created idempotently at database initialization; policy configuration participates in existing settings export/import. The new attempts are independent of legacy trust-score evidence; historical run-linked attempts follow the run's deletion cascade, and repository-only evidence is removed with a deleted target. A restart marks interrupted attempts incomplete. No raw subprocess errors or repository credentials are stored in the new evidence; error messages deliberately identify the failed stage rather than raw potentially sensitive output.
+
+## Restic diagnostics
+
+Verification attempts record recognized Restic failures and lock cleanup warnings in
+`evidence.restic_diagnostics`. Each entry contains the command stage, category,
+exit code, severity and a fixed diagnostic message. The report's reason displays
+recognized failures and successful verification with a cleanup warning. Logs
+correlate these diagnostics with target, attempt, run (when applicable) and session.
+No free-form command output, repository URL or credentials are copied into these
+new evidence fields. Existing legacy command logs and API responses are unchanged.
+
+Exit code 11 indicates inability to acquire a repository lock, not proof of a
+stale lock or repository corruption. A cleanup warning with exit code 0 does not
+invalidate a successful verification. Network, access and integrity text matches
+are conservative hints; unrecognized errors remain unclassified failures. This
+change does not alter retry, unlock, retention or scheduling behavior and requires
+no database migration. Historical evidence is not rewritten.
+
+For the reproduced upstream lock-cleanup behavior, operational precautions and
+standalone reproduction procedure, see [Restic known limitations](restic-known-limitations.md).

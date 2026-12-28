@@ -19,6 +19,7 @@ from app.core.security import decrypt_config
 from app.services.integrity_evidence import choose_files, compare, hash_sample, resolve_snapshot
 from app.services.integrity_policy import KINDS, IntegrityPolicy, decision, next_due, now_utc
 from app.services.lock_manager import BackupLockManager
+from app.services.restic_diagnostics import MAX_DIAGNOSTICS, capture_diagnostics, diagnostic_evidence
 
 logger = logging.getLogger("arkive.target_integrity")
 BAD = {"failed", "incomplete", "snapshot_unavailable"}
@@ -109,6 +110,7 @@ class TargetIntegrity:
         reason=None,
         context=None,
         session_id=None,
+        initial_diagnostics=(),
     ):
         attempt_id = uuid.uuid4().hex
         started = now_utc()
@@ -138,11 +140,22 @@ class TargetIntegrity:
                 ),
             )
             await db.commit()
-        logger.info("Integrity %s started: target=%s origin=%s attempt=%s", kind, target["id"], origin, attempt_id)
+        run_id = row.get("run_id") if row else None
+        logger.info(
+            "Integrity %s started: target=%s origin=%s attempt=%s run=%s session=%s",
+            kind,
+            target["id"],
+            origin,
+            attempt_id,
+            run_id or "-",
+            evidence["session_id"],
+        )
+        diagnostics = []
         try:
-            if operation:
-                status, reason, result_evidence = await operation()
-                evidence.update(result_evidence)
+            with capture_diagnostics() as diagnostics:
+                if operation:
+                    status, reason, result_evidence = await operation()
+                    evidence.update(result_evidence)
         except asyncio.CancelledError:
             status, reason = "incomplete", "Verification cancelled"
             raise
@@ -150,6 +163,29 @@ class TargetIntegrity:
             logger.warning("Integrity %s failed for target %s (%s)", kind, target["id"], type(exc).__name__)
             status, reason = "failed", f"{kind} operation failed ({type(exc).__name__})"
         finally:
+            diagnostics = [*initial_diagnostics, *diagnostics][:MAX_DIAGNOSTICS]
+            if diagnostics:
+                evidence["restic_diagnostics"] = diagnostic_evidence(diagnostics)
+                errors = [d for d in diagnostics if d.severity == "error"]
+                warnings = [d for d in diagnostics if d.severity == "warning"]
+                if status in ("failed", "snapshot_unavailable") and errors:
+                    reason = errors[-1].summary()
+                elif status == "passed" and warnings:
+                    # Successful data verification remains successful. The
+                    # cleanup warning is not evidence of corrupted data.
+                    reason = warnings[-1].summary()
+                for issue in diagnostics:
+                    logger.warning(
+                        "Integrity diagnostic: target=%s origin=%s attempt=%s run=%s session=%s stage=%s category=%s rc=%s",
+                        target["id"],
+                        origin,
+                        attempt_id,
+                        run_id or "-",
+                        evidence["session_id"],
+                        issue.stage,
+                        issue.category,
+                        issue.exit_code,
+                    )
             async with connect_db(self.config.db_path) as db:
                 await db.execute(
                     """UPDATE integrity_attempts SET snapshot_id=?, completed_at=?, duration_seconds=?,
@@ -166,7 +202,7 @@ class TargetIntegrity:
                 )
                 await db.commit()
             logger.info(
-                "Integrity %s completed: target=%s origin=%s attempt=%s status=%s duration=%.3fs reason=%s",
+                "Integrity %s completed: target=%s origin=%s attempt=%s status=%s duration=%.3fs reason=%s run=%s session=%s",
                 kind,
                 target["id"],
                 origin,
@@ -174,6 +210,8 @@ class TargetIntegrity:
                 status,
                 time.monotonic() - clock,
                 reason or "-",
+                run_id or "-",
+                evidence["session_id"],
             )
         return status
 
@@ -234,7 +272,9 @@ class TargetIntegrity:
             else ("failed", "Restic repository check failed or timed out", {})
         )
 
-    async def run_target(self, target, row, plan, policy, origin, *, snapshots=None, session_id=None):
+    async def run_target(
+        self, target, row, plan, policy, origin, *, snapshots=None, session_id=None, snapshot_diagnostics=()
+    ):
         """Run while lock held; return per-kind states. Manual is snapshot only."""
         states = {}
         session_id = session_id or uuid.uuid4().hex
@@ -247,6 +287,7 @@ class TargetIntegrity:
                 policy,
                 lambda: self.metadata(target, row, plan, historical=origin != "automatic", snapshots=snapshots),
                 session_id=session_id,
+                initial_diagnostics=snapshot_diagnostics,
             )
         if origin == "manual":
             async with connect_db(self.config.db_path) as db:

@@ -12,6 +12,7 @@ from app.core.config import ArkiveConfig
 from app.core.security import decrypt_value
 from app.services.host_identity import resolve_hostname
 from app.services.repo_paths import build_repo_path
+from app.services.restic_diagnostics import record_diagnostics
 from app.services.settings_store import DEFAULTS, get_int_setting
 from app.utils.subprocess_runner import run_command
 
@@ -115,6 +116,12 @@ def _snapshot_size_bytes(snapshot: dict[str, Any]) -> int:
     return 0
 
 
+async def _run_restic(stage: str, target: dict, cmd: list[str], **kwargs):
+    result = await run_command(cmd, **kwargs)
+    record_diagnostics(stage, target.get("id", "-"), result)
+    return result
+
+
 class BackupEngine:
     """Wraps restic binary for backup operations."""
 
@@ -208,7 +215,9 @@ class BackupEngine:
             env["RCLONE_CONFIG"] = str(self.config.rclone_config)
 
         # Check if already initialized
-        result = await run_command(
+        result = await _run_restic(
+            "snapshots",
+            target,
             ["restic", "-r", repo, "snapshots", "--json"],
             env=env,
             timeout=60,
@@ -218,7 +227,9 @@ class BackupEngine:
             return True
 
         # Initialize
-        result = await run_command(
+        result = await _run_restic(
+            "init",
+            target,
             ["restic", "init", "-r", repo],
             env=env,
             timeout=120,
@@ -306,7 +317,9 @@ class BackupEngine:
         # Run with retry for transient network errors
         last_result = None
         for attempt in range(1, MAX_RETRIES + 1):
-            last_result = await run_command(
+            last_result = await _run_restic(
+                "backup",
+                target,
                 cmd,
                 env=env,
                 timeout=timeout,
@@ -448,7 +461,7 @@ class BackupEngine:
         if prune:
             cmd.append("--prune")
         cmd.append("--json")
-        result = await run_command(cmd, env=env, timeout=3600 * 4 if prune else 900)
+        result = await _run_restic("forget", target, cmd, env=env, timeout=3600 * 4 if prune else 900)
 
         return {
             "status": "success" if result.returncode == 0 else "failed",
@@ -479,7 +492,9 @@ class BackupEngine:
         if target.get("type") != "local":
             env["RCLONE_CONFIG"] = str(self.config.rclone_config)
 
-        result = await run_command(
+        result = await _run_restic(
+            "snapshots",
+            target,
             ["restic", "snapshots", "-r", repo, "--json"],
             env=env,
             timeout=120,
@@ -549,7 +564,9 @@ class BackupEngine:
         env = self._get_restic_env(password)
         if target.get("type") != "local":
             env["RCLONE_CONFIG"] = str(self.config.rclone_config)
-        result = await run_command(
+        result = await _run_restic(
+            "rewrite",
+            target,
             [
                 "restic",
                 "rewrite",
@@ -601,7 +618,7 @@ class BackupEngine:
             cmd.extend(f"--include={p}" for p in paths)
         cmd.extend(["--", snapshot_id])
 
-        result = await run_command(cmd, env=env, timeout=3600)
+        result = await _run_restic("restore", target, cmd, env=env, timeout=3600)
         return {
             "status": "success" if result.returncode == 0 else "failed",
             "output": result.stdout[:500],
@@ -619,7 +636,9 @@ class BackupEngine:
         if target.get("type") != "local":
             env["RCLONE_CONFIG"] = str(self.config.rclone_config)
 
-        result = await run_command(
+        result = await _run_restic(
+            "unlock",
+            target,
             ["restic", "unlock", "-r", repo],
             env=env,
             timeout=60,
@@ -635,7 +654,9 @@ class BackupEngine:
         env = self._get_restic_env(password)
         if target.get("type") != "local":
             env["RCLONE_CONFIG"] = str(self.config.rclone_config)
-        result = await run_command(
+        result = await _run_restic(
+            "check_full" if read_data else "check",
+            target,
             [
                 "restic",
                 "check",
@@ -664,7 +685,9 @@ class BackupEngine:
         env = self._get_restic_env(password)
         if target.get("type") != "local":
             env["RCLONE_CONFIG"] = str(self.config.rclone_config)
-        result = await run_command(
+        result = await _run_restic(
+            "ls",
+            target,
             ["restic", "ls", "-r", self._repo_path(target), "--json", "--recursive", "--", snapshot_id],
             env=env,
             timeout=600,
@@ -694,7 +717,9 @@ class BackupEngine:
         if target.get("type") != "local":
             env["RCLONE_CONFIG"] = str(self.config.rclone_config)
 
-        result = await run_command(
+        result = await _run_restic(
+            "ls",
+            target,
             ["restic", "ls", "-r", repo, "--json", "--", snapshot_id, path],
             env=env,
             timeout=120,

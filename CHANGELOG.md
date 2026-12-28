@@ -19,10 +19,14 @@ When a version is tagged, its section here becomes the GitHub release notes
 - Support administrator-configured rclone remotes, including pCloud, as storage targets.
 
 ### Fixed
+- Preserve structured Restic failure and lock-cleanup diagnostics in verification evidence, including command stage and exit code; keep successful checks distinct from cleanup warnings.
 - Freeze manual sample scheduling eligibility and historical skip decisions; distinguish full-check satisfaction, deferred/idle periodic polls and actual verification failures. Improve integrity summaries, session counts, sample size controls, and safe diagnostic logging. Legacy manual samples remain visible but cannot postpone checks without recorded eligibility.
 - Refresh Backup Jobs on live events with polling fallback; show last start, completion, duration, next scheduled run and report link. Record actual per-target elapsed time and distinguish logical bytes from packed data added.
 - Apply watched-directory exclusions to file backups, with filters scoped to each source; allow editing them in Settings. Existing saved filters now take effect, so review them before the next backup.
 - Honor `DOCKER_HOST` during startup and Docker client initialization, allowing socket proxies and alternative Unix sockets without the default socket mount.
+
+### Known limitations
+- Restic 0.20.0 can report a successful restore (exit code `0`) even when lock removal fails. Residual locks may block later integrity checks and retention. Arkive records recognized cleanup warnings separately from verification results; this change adds no automatic lock recovery. See [Restic known limitations](docs/restic-known-limitations.md).
 
 ## [0.7.6] - 2026-12-24
 

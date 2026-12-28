@@ -75,6 +75,7 @@ nav:
       - Restore drills: restore-drills.md
   - Operate:
       - Troubleshooting: troubleshooting.md
+      - Restic known limitations: restic-known-limitations.md
       - Upgrading: upgrading.md
       - Security and deployment model: security.md
       - Smoke test after deploying: homeserver-smoke-test.md
