@@ -340,7 +340,7 @@ class TestSchedulerIntegration:
         """Integrity verify job has the expected human-readable name."""
         scheduler._register_system_jobs()
         job = scheduler.scheduler.get_job(SYSTEM_JOB_INTEGRITY_VERIFY)
-        assert job.name == "Integrity Verify"
+        assert job.name == "Target Integrity Verification"
 
     def test_integrity_verify_not_in_job_map(self, scheduler):
         """System jobs should not appear in _job_map (user jobs only)."""
@@ -355,21 +355,15 @@ class TestSchedulerIntegration:
         assert count == 1
 
     @pytest.mark.asyncio
-    async def test_integrity_verify_runs(self, scheduler, mock_verify_engine, mock_config):
-        """Integrity verify job calls verify_all_targets and logs activity."""
-        await scheduler._run_integrity_verify()
+    async def test_integrity_verify_runs(self, scheduler, mock_verify_engine):
+        scheduler.backup_engine = MagicMock()
+        with patch("app.services.scheduler.TargetIntegrity.periodic", new_callable=AsyncMock) as periodic:
+            from app.services.target_integrity import PeriodicResult
 
-        mock_verify_engine.verify_all_targets.assert_awaited_once()
-
-        async with aiosqlite.connect(mock_config.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute(
-                "SELECT * FROM activity_log WHERE type = 'system' AND action = 'integrity_verify'"
-            )
-            row = await cursor.fetchone()
-
-        assert row is not None
-        assert "trust score" in row["message"]
+            periodic.return_value = PeriodicResult("nothing_due")
+            await scheduler._run_integrity_verify()
+        periodic.assert_awaited_once()
+        mock_verify_engine.verify_all_targets.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_integrity_verify_skips_without_engine(self, mock_orchestrator, mock_config):
@@ -388,8 +382,13 @@ class TestSchedulerIntegration:
     @pytest.mark.asyncio
     async def test_integrity_verify_handles_error(self, scheduler, mock_verify_engine):
         """Integrity verify catches exceptions and does not crash."""
-        mock_verify_engine.verify_all_targets.side_effect = RuntimeError("engine exploded")
-        await scheduler._run_integrity_verify()  # should not raise
+        scheduler.backup_engine = MagicMock()
+        with patch(
+            "app.services.scheduler.TargetIntegrity.periodic",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("engine exploded"),
+        ):
+            await scheduler._run_integrity_verify()  # should not raise
 
 
 # ===========================================================================

@@ -75,14 +75,30 @@ def make_orchestrator(mock_config, snapshots_return=None):
     backup_engine.backup = AsyncMock(
         return_value={
             "status": "success",
-            "snapshot_id": "abc123",
+            "snapshot_id": "abcdef12",
             "total_bytes_processed": 1024,
         }
     )
     backup_engine.forget = AsyncMock(return_value={"status": "success", "output": ""})
-    if snapshots_return is None:
-        snapshots_return = []
-    backup_engine.snapshots = AsyncMock(return_value=snapshots_return)
+
+    async def snapshots(target):
+        _, paths, excludes, tags = next(
+            c.args for c in reversed(backup_engine.backup.await_args_list) if c.args[0]["id"] == target["id"]
+        )
+        return [
+            {
+                "id": "abcdef12" + "0" * 56,
+                "short_id": "abcdef12",
+                "size": 1,
+                "paths": paths,
+                "excludes": excludes,
+                "tags": tags,
+            }
+        ]
+
+    backup_engine.snapshots = (
+        AsyncMock(side_effect=snapshots) if snapshots_return is None else AsyncMock(return_value=snapshots_return)
+    )
 
     notifier = AsyncMock()
     notifier.send = AsyncMock()
@@ -889,7 +905,7 @@ class TestOrchestratorFailureHandling:
 
             result = await orchestrator.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
 
-        assert result["status"] == "success"
+        assert result["status"] == "partial"  # intentionally empty snapshot listing
         assert str(mock_config.dump_dir) in captured_paths["paths"]
         assert watched_path in captured_paths["paths"]
         assert watched_id not in captured_paths["paths"]
@@ -1419,9 +1435,17 @@ class TestAutomaticDockerBackup:
             ).fetchone()
             report = json.loads(row[0])
             assert report["selection"] == plan
+            expected_policy = {
+                "sample": "manual",
+                "structural": "manual",
+                "full": "manual",
+                "max_files": 3,
+                "max_file_bytes": 256 * 1024 * 1024,
+                "max_total_bytes": 256 * 1024 * 1024,
+            }
             assert report["targets"] == [
-                {"id": "target-1", "name": "Local Test", "type": "local"},
-                {"id": "target-2", "name": "Second", "type": "local"},
+                {"id": "target-1", "name": "Local Test", "type": "local", "integrity_policy": expected_policy},
+                {"id": "target-2", "name": "Second", "type": "local", "integrity_policy": expected_policy},
             ]
             dispositions = {m["source"]: m["disposition"] for m in plan["mounts"]}
             assert dispositions["/host/apps/parent"] == "under_manual_root"
@@ -1499,6 +1523,8 @@ async def test_execution_report_records_target_time_and_observed_snapshot(db_pat
         }
 
     orch.backup_engine.backup.side_effect = backup
+    orch._internal_excludes = AsyncMock(return_value=[])
+    orch.backup_engine.snapshots.side_effect = None
     orch.backup_engine.snapshots.return_value = [
         {
             "id": snap_id,

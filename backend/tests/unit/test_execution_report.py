@@ -4,7 +4,6 @@ import pytest
 
 from app.services.execution_report import snapshot_evidence
 
-
 FULL = "a" * 64
 
 

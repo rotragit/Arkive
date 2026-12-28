@@ -41,6 +41,7 @@ const SSE_EVENT_NAMES: SSEEventType[] = [
   'verification:started',
   'verification:completed',
   'verification:failed',
+  'verification:status',
   'drill:started',
   'drill:completed',
   'notification',
@@ -75,6 +76,7 @@ function dispatchEvent(event: SSEEvent): void {
     if (event.type === 'verification:started') next.verificationStarted = event.data;
     if (event.type === 'verification:completed') next.verificationCompleted = event.data;
     if (event.type === 'verification:failed') next.verificationFailed = event.data;
+    if (event.type === 'verification:status') next.verificationStatus = event.data;
     if (event.type === 'drill:started') next.drillStarted = event.data;
     if (event.type === 'drill:completed') next.drillCompleted = event.data;
     return next;

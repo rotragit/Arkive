@@ -273,29 +273,18 @@ class TestSchedulerCoordination:
         await asyncio.gather(*sched._background_tasks)
 
     @pytest.mark.asyncio
-    async def test_integrity_verify_waits_for_backup_then_runs(self, tmp_path):
-        import asyncio
+    async def test_integrity_verify_defers_during_active_backup(self, tmp_path):
+        from app.services.target_integrity import TargetIntegrity
 
-        verify = MagicMock()
-        verify.verify_all_targets = AsyncMock(
-            return_value={"status": "completed", "overall_trust_score": 100, "targets": []}
-        )
-        sched, orchestrator = self._scheduler(tmp_path, verify_engine=verify)
+        engine = MagicMock()
+        sched, orchestrator = self._scheduler(tmp_path, backup_engine=engine)
+        sched.config.config_dir = tmp_path
         assert orchestrator.lock_manager.acquire_backup_lock("backup-run")
-
-        async def release():
-            await asyncio.sleep(0.1)
+        try:
+            assert (await TargetIntegrity(sched.config, engine).periodic()).status == "deferred_busy"
+            assert orchestrator.lock_manager.is_backup_running()
+        finally:
             orchestrator.lock_manager.release_backup_lock()
-
-        with (
-            patch("app.services.scheduler.log_activity", AsyncMock()),
-            patch("app.services.scheduler.aiosqlite.connect") as connect,
-        ):
-            connect.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
-            connect.return_value.__aexit__ = AsyncMock(return_value=False)
-            await asyncio.gather(release(), sched._run_integrity_verify())
-
-        verify.verify_all_targets.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_retention_holds_backup_lock(self, tmp_path):

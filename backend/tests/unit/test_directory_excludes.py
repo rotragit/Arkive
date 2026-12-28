@@ -8,7 +8,11 @@ import pytest
 from pydantic import ValidationError
 
 from app.models.discovery import DirectoryCreate
-from app.utils.directory_excludes import filter_explicit_sources, normalize_directory_patterns, scoped_directory_excludes
+from app.utils.directory_excludes import (
+    filter_explicit_sources,
+    normalize_directory_patterns,
+    scoped_directory_excludes,
+)
 
 
 def test_scoped_relative_patterns():
@@ -37,7 +41,8 @@ def test_normalization_and_api_model():
 
 
 @pytest.mark.parametrize(
-    "pattern", ["/etc", "../app-b", "foo/../../bar", "!*.log", "./!file", "./", "**", "**/**", "a//b", "a**b", "[", "a\\b", "a\n"]
+    "pattern",
+    ["/etc", "../app-b", "foo/../../bar", "!*.log", "./!file", "./", "**", "**/**", "a//b", "a**b", "[", "a\\b", "a\n"],
 )
 def test_invalid_patterns_rejected(pattern):
     with pytest.raises(ValueError):
@@ -54,15 +59,29 @@ def test_invalid_stored_pattern_list_rejected(patterns):
 
 def test_explicit_sources_under_excluded_paths_are_removed():
     paths = [
-        "/data", "/data/app-a", "/data/app-a/cache", "/data/app-a/cache/sub",
-        "/data/app-a/nested/cache/item", "/data/app-a/data", "/data/app-a/nested/data",
-        "/data/app-a/logs/sub/old1.txt", "/data/app-a/logs/old2.txt", "/data/app-a/logs/new.txt",
-        "/data/app-a-copy/cache", "/data/app-b/cache", "/data/app-a/cache-other",
+        "/data",
+        "/data/app-a",
+        "/data/app-a/cache",
+        "/data/app-a/cache/sub",
+        "/data/app-a/nested/cache/item",
+        "/data/app-a/data",
+        "/data/app-a/nested/data",
+        "/data/app-a/logs/sub/old1.txt",
+        "/data/app-a/logs/old2.txt",
+        "/data/app-a/logs/new.txt",
+        "/data/app-a-copy/cache",
+        "/data/app-b/cache",
+        "/data/app-a/cache-other",
     ]
     rules = [("/data/app-a", ["cache/", "./data/", "logs/**/old?.txt"])]
     assert filter_explicit_sources(paths, rules) == [
-        "/data", "/data/app-a", "/data/app-a/nested/data", "/data/app-a/logs/new.txt",
-        "/data/app-a-copy/cache", "/data/app-b/cache", "/data/app-a/cache-other",
+        "/data",
+        "/data/app-a",
+        "/data/app-a/nested/data",
+        "/data/app-a/logs/new.txt",
+        "/data/app-a-copy/cache",
+        "/data/app-b/cache",
+        "/data/app-a/cache-other",
     ]
     assert filter_explicit_sources(["relative"], []) == ["relative"]
     assert filter_explicit_sources(["relative"], [("/data/app-a", [])]) == ["relative"]

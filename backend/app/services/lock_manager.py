@@ -7,6 +7,7 @@ for the backup and restore lock files used by orchestrator.py and restore.py.
 import json
 import logging
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -222,3 +223,38 @@ class BackupLockManager:
         if self.lock_file.exists():
             return "Another backup is already running"
         return "Backup could not start because the lock could not be acquired"
+
+    def verification_conflict_message(self) -> str:
+        """Describe a busy operation without exposing paths, credentials or arbitrary lock contents."""
+        base = "Backup, restore or verification already running"
+        for path, operation in ((self.restore_lock_file, "Restore"), (self.lock_file, "Backup")):
+            try:
+                data = parse_lock_file(path.read_text())
+            except OSError:
+                continue
+            if not data or self._is_lock_stale(data):
+                continue
+            run_id = data.run_id
+            if operation == "Backup":
+                if run_id.startswith("integrity-repository:"):
+                    operation = "Manual repository verification"
+                    target_id = run_id.removeprefix("integrity-repository:")
+                    if re.fullmatch(r"[0-9a-f]{8,64}", target_id):
+                        operation += f" (target {target_id})"
+                elif run_id.startswith("integrity:"):
+                    operation = "Manual snapshot verification"
+                    backup_id = run_id.removeprefix("integrity:")
+                    if re.fullmatch(r"[0-9a-f]{8,64}", backup_id):
+                        operation += f" (run {backup_id})"
+                elif run_id == "target-integrity-periodic":
+                    operation = "Periodic integrity verification"
+                else:
+                    operation = "Backup or maintenance"
+            # Only include a validated timestamp; IDs are internal and may be arbitrary.
+            try:
+                started = datetime.fromisoformat(data.started_at)
+                since = f" since {started.isoformat()}" if started.tzinfo else ""
+            except ValueError:
+                since = ""
+            return f"{base}: {operation}{since}"
+        return base

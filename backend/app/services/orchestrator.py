@@ -42,6 +42,7 @@ from app.services.discovery import DiscoveryEngine
 from app.services.discovery_persistence import persist_discovery_results
 from app.services.execution_report import snapshot_evidence
 from app.services.flash_backup import FlashBackup
+from app.services.integrity_policy import IntegrityPolicy
 from app.services.lock_manager import (
     BackupLockManager,
     _get_proc_start_time,  # noqa: F401 — re-export for backward compat
@@ -53,6 +54,7 @@ from app.services.mysql_accounts import ACCOUNTS_DB_NAME, ACCOUNTS_KIND
 from app.services.notifier import Notifier
 from app.services.repo_paths import build_repo_path
 from app.services.retention import read_retention_settings
+from app.services.target_integrity import BAD, TargetIntegrity, get_policy
 from app.utils.directory_excludes import filter_explicit_sources, scoped_directory_excludes
 from app.utils.mounts import host_path_for
 from app.utils.redact import redact_credentials
@@ -205,6 +207,7 @@ _PHASE_ORDER = [
     "uploading",
     "retention_cleanup",
     "refreshing_snapshots",
+    "verifying",
 ]
 
 
@@ -726,6 +729,7 @@ class BackupOrchestrator:
                 if not targets_json:
                     plan["warnings"].append("No enabled storage targets")
                 for target in planned_targets:
+                    target["integrity_policy"] = (await get_policy(db, target["id"])).model_dump()
                     if not target.get("type"):
                         plan["warnings"].append(f"Storage target {target['id']} no longer exists")
                 report = {
@@ -864,6 +868,7 @@ class BackupOrchestrator:
                     )
 
             # Step 8b: Refresh snapshot cache
+            observed_snapshots = {}
             await self._update_progress(run_id, "refreshing_snapshots")
             async with aiosqlite.connect(self.config.db_path) as db:
                 db.row_factory = aiosqlite.Row
@@ -871,6 +876,7 @@ class BackupOrchestrator:
                     try:
                         snapshots = await self.backup_engine.snapshots(target)
                         target_id = target.get("id", "")
+                        observed_snapshots[target_id] = snapshots
                         # The existing listing also supplies evidence for the run's
                         # own snapshot. Never infer that a planned path was read.
                         cursor = await db.execute(
@@ -934,6 +940,57 @@ class BackupOrchestrator:
                         logger.warning(
                             "Failed to refresh snapshots for target %s: %s", target.get("name", target.get("id", "")), e
                         )
+
+            # The orchestrator already owns the backup lock. Keep it until
+            # verification subprocesses have completed or been cancelled.
+            if resolved_targets:
+                await self._update_progress(run_id, "verifying")
+                integrity = TargetIntegrity(self.config, self.backup_engine)
+                policies = {t["id"]: IntegrityPolicy.model_validate(t["integrity_policy"]) for t in planned_targets}
+                async with aiosqlite.connect(self.config.db_path) as db:
+                    db.row_factory = aiosqlite.Row
+                    cursor = await db.execute(
+                        "SELECT * FROM job_run_targets WHERE run_id = ? AND status IN ('success','partial')",
+                        (run_id,),
+                    )
+                    integrity_rows = {r["target_id"]: dict(r) for r in await cursor.fetchall()}
+                for target in resolved_targets:
+                    if self._is_cancelled(run_id):
+                        return await self._cancel(run_id)
+                    row = integrity_rows[target["id"]]
+                    row["job_id"] = job_id
+                    task = asyncio.create_task(
+                        integrity.run_target(
+                            target,
+                            row,
+                            plan,
+                            policies[target["id"]],
+                            "automatic",
+                            snapshots=observed_snapshots.get(target["id"]),
+                            session_id=f"automatic:{run_id}",
+                        )
+                    )
+                    try:
+                        while not task.done():
+                            if self._is_cancelled(run_id):
+                                task.cancel()
+                                await asyncio.gather(task, return_exceptions=True)
+                                return await self._cancel(run_id)
+                            await asyncio.wait({task}, timeout=0.5)
+                        states = task.result()
+                        problems = [f"{kind}: {state}" for kind, state in states.items() if state in BAD]
+                        if problems:
+                            warnings.append(
+                                f"{target.get('name', target['id'])}: integrity verification " + ", ".join(problems)
+                            )
+                    except Exception as exc:
+                        warnings.append(
+                            f"{target.get('name', target['id'])}: integrity verification error ({type(exc).__name__})"
+                        )
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
 
             # Step 9: Complete — check if any targets failed
             duration = int(time.monotonic() - start_time)

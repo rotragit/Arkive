@@ -40,8 +40,8 @@ describe('phasesForJobType', () => {
 	it('omits phases the job type does not run', () => {
 		expect(phasesForJobType('db_dump').map((p) => p.key)).not.toContain('flash_backup');
 		expect(phasesForJobType('flash').map((p) => p.key)).not.toContain('dumping_databases');
-		expect(phasesForJobType('full')).toHaveLength(6);
-		expect(phasesForJobType(null)).toHaveLength(6);
+		expect(phasesForJobType('full')).toHaveLength(7);
+		expect(phasesForJobType(null)).toHaveLength(7);
 	});
 
 	it('maps backend phase strings onto the filtered list', () => {

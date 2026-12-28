@@ -217,6 +217,9 @@
 								{#if job.last_run?.status}
 									<span class="text-xs text-text-secondary">Last run:</span>
 									<StatusBadge status={job.last_run.status} size="sm" />
+									{#if job.last_run.status === 'running' && job.last_run.phase === 'verifying'}
+										<span class="text-xs text-text-secondary">Verifying</span>
+									{/if}
 								{/if}
 							</div>
 							<p class="text-xs text-text-secondary">

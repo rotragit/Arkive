@@ -123,6 +123,37 @@ CREATE INDEX IF NOT EXISTS idx_backup_restore_samples_latest
     ON backup_restore_samples(run_target_id, checked_at DESC);
 
 
+-- Policies are separate from credentials and immutable attempt history.
+CREATE TABLE IF NOT EXISTS target_integrity_policies (
+    target_id TEXT PRIMARY KEY REFERENCES storage_targets(id) ON DELETE CASCADE,
+    policy_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS integrity_attempts (
+    id TEXT PRIMARY KEY,
+    run_target_id INTEGER REFERENCES job_run_targets(id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL,
+    snapshot_id TEXT,
+    kind TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    policy_json TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    duration_seconds REAL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    evidence_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_integrity_attempt_target_kind
+    ON integrity_attempts(target_id, kind, status, completed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_integrity_attempt_run_target
+    ON integrity_attempts(run_target_id, started_at);
+CREATE TRIGGER IF NOT EXISTS cleanup_target_integrity AFTER DELETE ON storage_targets
+BEGIN
+    DELETE FROM target_integrity_policies WHERE target_id = OLD.id;
+    DELETE FROM integrity_attempts WHERE target_id = OLD.id AND run_target_id IS NULL;
+END;
+
+
 CREATE TABLE IF NOT EXISTS job_run_databases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL REFERENCES job_runs(id) ON DELETE CASCADE,

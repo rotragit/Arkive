@@ -12,9 +12,11 @@ from datetime import UTC, datetime
 
 import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.dependencies import (
     connect_db,
+    get_backup_engine,
     get_config,
     get_db,
     get_event_bus,
@@ -23,7 +25,9 @@ from app.core.dependencies import (
     require_auth,
 )
 from app.models.jobs import BackupJobCreate, BackupJobUpdate
+from app.services.lock_manager import BackupLockManager
 from app.services.orchestrator import cleanup_stale_backup_lock
+from app.services.target_integrity import TargetIntegrity, get_policy
 from app.utils.cron import next_fire_times
 from app.utils.cron_validation import validate_cron_expression
 from app.utils.redact import redact_credentials
@@ -103,6 +107,7 @@ async def list_jobs(
     limit: int = Query(default=200, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     db: aiosqlite.Connection = Depends(get_db),
+    orchestrator=Depends(get_orchestrator),
 ):
     """List all backup jobs with computed last_run and next_run."""
     cursor = await db.execute("SELECT COUNT(*) FROM backup_jobs")
@@ -115,8 +120,12 @@ async def list_jobs(
     rows = await cursor.fetchall()
 
     jobs = [_row_to_job(row) for row in rows]
+    progress = getattr(orchestrator, "run_progress", None)
     for job in jobs:
         await _enrich_job(db, job)
+        last_run = job.get("last_run")
+        if last_run and last_run["status"] == "running" and isinstance(progress, dict):
+            last_run["phase"] = progress.get(last_run["id"], {}).get("phase")
 
     return {
         "items": jobs,
@@ -281,9 +290,97 @@ async def get_run(run_id: str, db: aiosqlite.Connection = Depends(get_db), orche
             sample = await cursor.fetchone()
             if sample:
                 target["restore_sample"] = dict(sample)
+        cursor = await db.execute(
+            "SELECT * FROM integrity_attempts WHERE run_target_id=? ORDER BY started_at DESC, id", (target["id"],)
+        )
+        target["integrity_attempts"] = []
+        for attempt in await cursor.fetchall():
+            item = dict(attempt)
+            item["policy"] = json.loads(item.pop("policy_json"))
+            item["evidence"] = json.loads(item.pop("evidence_json"))
+            target["integrity_attempts"].append(item)
+    lock = getattr(orchestrator, "lock_manager", None)
+    run["integrity_busy"] = bool(
+        isinstance(lock, BackupLockManager) and (lock.is_backup_running() or lock.is_restore_running())
+    )
+    run["integrity_busy_reason"] = lock.verification_conflict_message() if run["integrity_busy"] else None
     run["progress"] = orchestrator.run_progress.get(run_id) if orchestrator and run["status"] == "running" else None
 
     return run
+
+
+class SnapshotVerificationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_id: str | None = Field(default=None, min_length=1, max_length=128)
+    snapshot_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{8,64}$")
+
+
+@router.post("/runs/{run_id}/verify", status_code=202)
+async def verify_run_snapshots(
+    run_id: str,
+    request: SnapshotVerificationRequest,
+    db: aiosqlite.Connection = Depends(get_db),
+    config=Depends(get_config),
+    engine=Depends(get_backup_engine),
+    event_bus=Depends(get_event_bus),
+):
+    if engine is None:
+        raise HTTPException(503, "Backup engine unavailable")
+    if (request.target_id is None) != (request.snapshot_id is None):
+        raise HTTPException(422, "Provide both target_id and snapshot_id, or neither")
+    run = await (await db.execute("SELECT status FROM job_runs WHERE id=?", (run_id,))).fetchone()
+    if not run:
+        raise HTTPException(404, "Run not found")
+    if run["status"] == "running":
+        raise HTTPException(409, "Backup is still running")
+    integrity = TargetIntegrity(config, engine)
+    rows = await integrity.rows(db, run_id=run_id, target_id=request.target_id)
+    if request.target_id:
+        rows = [r for r in rows if request.snapshot_id in (r["snapshot_id"], r["evidence_id"])]
+        if len(rows) != 1:
+            raise HTTPException(404, "Snapshot association missing or ambiguous")
+    if not rows:
+        raise HTTPException(404, "No recorded snapshots to verify")
+    if not integrity.lock.acquire_backup_lock(f"integrity:{run_id}"):
+        message = integrity.lock.verification_conflict_message()
+        logger.info("Integrity verification request rejected (busy): %s", message)
+        raise HTTPException(409, message)
+
+    session_id = uuid.uuid4().hex
+
+    async def work():
+        try:
+            for row in rows:
+                try:
+                    async with connect_db(config.db_path) as connection:
+                        policy = await get_policy(connection, row["target_id"])
+                        target = await integrity.load_target(connection, row["target_id"])
+                    if target is None:
+                        await integrity.attempt(
+                            {"id": row["target_id"]},
+                            row,
+                            "metadata",
+                            "manual",
+                            policy,
+                            status="snapshot_unavailable",
+                            reason="Target deleted or disabled",
+                            session_id=session_id,
+                        )
+                        continue
+                    await integrity.run_target(
+                        target, row, integrity.plan(row), policy, "manual", session_id=session_id
+                    )
+                except Exception as exc:
+                    logger.warning("Snapshot verification failed (%s)", type(exc).__name__)
+        finally:
+            integrity.lock.release_backup_lock()
+            if event_bus:
+                await event_bus.publish("verification:completed", {"run_id": run_id, "origin": "manual"})
+
+    task = asyncio.create_task(work())
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return {"status": "started", "run_id": run_id, "snapshot_count": len(rows)}
 
 
 @router.get("/runs/{run_id}/logs")

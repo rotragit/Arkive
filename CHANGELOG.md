@@ -10,6 +10,7 @@ When a version is tagged, its section here becomes the GitHub release notes
 ## [Unreleased]
 
 ### Added
+- Per-target integrity policies, exact-snapshot metadata and bounded sample verification, explicit manual repository checks, and historical verification attempts. Optional checks default to Manual only; configure each target after upgrading. See [target integrity](docs/target-integrity.md).
 - Historical backup execution reports with frozen source selections, mount decisions, target results, observed snapshot metadata and exact-snapshot sample restore evidence.
 - Responsive Docker mount mosaic, table and list views with saved browser preference, search, filters and a read-only job file selection preview using the shared backup planner.
 - Persistent whole-mount and relative Docker exclusions, applied to automatic and manual file sources in opt-in mode, with alias-aware filters and config export/import.
@@ -18,6 +19,7 @@ When a version is tagged, its section here becomes the GitHub release notes
 - Support administrator-configured rclone remotes, including pCloud, as storage targets.
 
 ### Fixed
+- Freeze manual sample scheduling eligibility and historical skip decisions; distinguish full-check satisfaction, deferred/idle periodic polls and actual verification failures. Improve integrity summaries, session counts, sample size controls, and safe diagnostic logging. Legacy manual samples remain visible but cannot postpone checks without recorded eligibility.
 - Refresh Backup Jobs on live events with polling fallback; show last start, completion, duration, next scheduled run and report link. Record actual per-target elapsed time and distinguish logical bytes from packed data added.
 - Apply watched-directory exclusions to file backups, with filters scoped to each source; allow editing them in Settings. Existing saved filters now take effect, so review them before the next backup.
 - Honor `DOCKER_HOST` during startup and Docker client initialization, allowing socket proxies and alternative Unix sockets without the default socket mount.

@@ -18,6 +18,7 @@ from app.services.lock_manager import BackupLockManager
 from app.services.offsite import OFFSITE_NOTIFIED_AT_KEY, OFFSITE_WARNING_SINCE_KEY, evaluate_offsite
 from app.services.retention import read_retention_settings
 from app.services.settings_store import DEFAULTS, get_bool_setting, get_setting, set_setting
+from app.services.target_integrity import TargetIntegrity
 from app.utils.cron import crontab_trigger
 
 logger = logging.getLogger("arkive.scheduler")
@@ -185,27 +186,20 @@ class ArkiveScheduler:
             )
             logger.info("Registered system job: Activity Log Prune (daily 2 AM)")
 
-        # 5. Integrity Check — weekly Sunday at 5 AM (after retention at 4 AM)
-        if not self.scheduler.get_job(SYSTEM_JOB_INTEGRITY_CHECK):
-            self.scheduler.add_job(
-                self._run_integrity_check,
-                trigger=CronTrigger(day_of_week="sun", hour=5, minute=0),
-                id=SYSTEM_JOB_INTEGRITY_CHECK,
-                replace_existing=True,
-                name="Integrity Check",
-            )
-            logger.info("Registered system job: Integrity Check (weekly Sunday 5 AM)")
-
-        # 6. Integrity Verify — weekly Sunday at 6 AM (after integrity check at 5 AM)
+        # One policy-aware scheduler replaces the two unconditional weekly jobs.
+        if self.scheduler.get_job(SYSTEM_JOB_INTEGRITY_CHECK):
+            self.scheduler.remove_job(SYSTEM_JOB_INTEGRITY_CHECK)
         if not self.scheduler.get_job(SYSTEM_JOB_INTEGRITY_VERIFY):
             self.scheduler.add_job(
                 self._run_integrity_verify,
-                trigger=CronTrigger(day_of_week="sun", hour=6, minute=0),
+                trigger=IntervalTrigger(minutes=15),
                 id=SYSTEM_JOB_INTEGRITY_VERIFY,
                 replace_existing=True,
-                name="Integrity Verify",
+                max_instances=1,
+                coalesce=True,
+                name="Target Integrity Verification",
             )
-            logger.info("Registered system job: Integrity Verify (weekly Sunday 6 AM)")
+            logger.info("Registered system job: Target Integrity Verification (every 15m)")
 
         # 7. Backup freshness + heartbeat — every 15 minutes
         if not self.scheduler.get_job(SYSTEM_JOB_FRESHNESS):
@@ -633,149 +627,33 @@ class ArkiveScheduler:
             logger.info("System job: removed %d expired guided-restore folder(s)", removed)
 
     async def _run_integrity_check(self) -> None:
-        """System job: run restic repository integrity check on all enabled targets.
-
-        Calls BackupEngine.check() for each enabled storage target. On failure,
-        sends a notification via Notifier if available, and always logs an
-        activity entry for each result.
-        """
-        if not self.backup_engine:
-            logger.debug("Backup engine not available, skipping integrity check")
-            return
-        try:
-            logger.info("System job: starting integrity check")
-
-            async with aiosqlite.connect(self.config.db_path) as db:
-                db.row_factory = aiosqlite.Row
-                cursor = await db.execute("SELECT * FROM storage_targets WHERE enabled = 1")
-                targets = [dict(row) for row in await cursor.fetchall()]
-
-            if not targets:
-                logger.info("System job: no enabled targets, skipping integrity check")
-                return
-
-            results = []
-            for target in targets:
-                target_name = target.get("name", target["id"])
-                try:
-                    target["config"] = decrypt_config(
-                        target.get("config", "{}"),
-                        str(self.config.config_dir),
-                    )
-                    result = await self.backup_engine.check(target)
-                    results.append(
-                        {
-                            "target_id": target["id"],
-                            "status": result.get("status", "unknown"),
-                        }
-                    )
-                    logger.info(
-                        "Integrity check for target %s (%s): %s",
-                        target["id"],
-                        target_name,
-                        result.get("status"),
-                    )
-                except Exception as e:
-                    error_msg = str(e)
-                    logger.error(
-                        "Integrity check failed for target %s (%s): %s",
-                        target["id"],
-                        target_name,
-                        error_msg,
-                    )
-                    results.append(
-                        {
-                            "target_id": target["id"],
-                            "status": "failed",
-                            "error": error_msg,
-                        }
-                    )
-                    if self.notifier:
-                        try:
-                            await self.notifier.send(
-                                "verification.failed",
-                                "Integrity Check Failed",
-                                f"Repository {target_name} failed integrity check: {error_msg}",
-                                "error",
-                            )
-                        except Exception as notify_err:
-                            logger.error("Failed to send integrity failure notification: %s", notify_err)
-
-            async with aiosqlite.connect(self.config.db_path) as db:
-                await log_activity(
-                    db,
-                    "system",
-                    "integrity_check",
-                    f"Integrity check completed for {len(targets)} targets",
-                    {"results": results},
-                )
-            logger.info("System job: integrity check complete — %d targets processed", len(targets))
-        except Exception as e:
-            logger.error("System job: integrity check failed: %s", e)
+        """Compatibility entry point; all automatic checks obey target policies."""
+        await self._run_integrity_verify()
 
     async def _run_integrity_verify(self) -> None:
-        """System job: run full verification pipeline (restic check + restore test + DB validation).
-
-        Checks the backup lock before starting to avoid conflicts with active backups.
-        Delegates to VerifyEngine for the actual verification work.
-        """
-        if not self.verify_engine:
-            logger.debug("Verify engine not available, skipping integrity verify")
+        if not self.backup_engine:
             return
         try:
-            if not await self._wait_until_idle(self.system_job_lock_wait_seconds):
-                logger.warning("System job: integrity verify skipped — backup/restore still running")
-                return
-            logger.info("System job: starting integrity verify")
-            result = await self.verify_engine.verify_all_targets()
-            status = result.get("status", "unknown")
-            trust_score = result.get("overall_trust_score", 0.0)
-
-            async with aiosqlite.connect(self.config.db_path) as db:
-                severity = "info" if status == "completed" else "warning"
-                await log_activity(
-                    db,
-                    "system",
-                    "integrity_verify",
-                    f"Integrity verify {status}: trust score {trust_score}",
-                    {"status": status, "trust_score": trust_score, "targets": result.get("targets", [])},
-                    severity=severity,
-                )
-
-            # Publish SSE event so the frontend updates
+            result = await TargetIntegrity(self.config, self.backup_engine).periodic()
+        except Exception as exc:
+            logger.warning("Periodic integrity verification failed (%s)", type(exc).__name__)
             if self.event_bus:
-                await self.event_bus.publish(
-                    "verification:completed",
-                    {
-                        "status": status,
-                        "trust_score": trust_score,
-                        "target_count": len(result.get("targets", [])),
-                    },
-                )
-
-            # Notify on failure or low trust score
-            failed_targets = [
-                t for t in result.get("targets", []) if t.get("status") == "failed" or t.get("trust_score", 100) < 50
-            ]
-            if failed_targets and self.notifier:
-                names = ", ".join(t.get("target_name", t.get("target_id", "?")) for t in failed_targets)
-                try:
-                    await self.notifier.send(
-                        "verification.failed",
-                        "Verification Failed",
-                        f"Verification failed for: {names}. Trust score: {trust_score}",
-                        "error",
-                    )
-                except Exception as notify_err:
-                    logger.warning("Failed to send verification failure notification: %s", notify_err)
-
-            logger.info(
-                "System job: integrity verify complete — status=%s trust_score=%.1f",
-                status,
-                trust_score,
+                await self.event_bus.publish("verification:failed", {"origin": "periodic", "status": "failed"})
+            return
+        if self.event_bus:
+            event = {"completed": "verification:completed", "failed": "verification:failed"}.get(
+                result.status, "verification:status"
             )
-        except Exception as e:
-            logger.error("System job: integrity verify failed: %s", e)
+            await self.event_bus.publish(
+                event, {"origin": "periodic", "status": result.status, "targets_checked": result.targets_checked}
+            )
+        if result.failures and self.notifier:
+            try:
+                await self.notifier.send(
+                    "verification.failed", "Integrity Verification Failed", "; ".join(result.failures), severity="error"
+                )
+            except Exception as exc:
+                logger.warning("Periodic integrity notification failed (%s)", type(exc).__name__)
 
     # ---- Restore drills ----
 

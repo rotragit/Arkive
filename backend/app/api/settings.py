@@ -22,10 +22,12 @@ from app.core.activity import log_activity
 from app.core.dependencies import get_cloud_manager, get_config, get_db, get_event_bus, require_auth
 from app.core.security import decrypt_config, decrypt_value, encrypt_config, encrypt_value, is_encrypted
 from app.services.freshness import ping_heartbeat
+from app.services.integrity_policy import IntegrityPolicy
 from app.services.mount_policies import SETTING as MOUNT_POLICY_SETTING
 from app.services.mount_policies import parse_policies
 from app.services.recovery_kit import build_recovery_kit
 from app.services.settings_store import DEFAULTS, get_setting, set_setting
+from app.services.target_integrity import get_policy
 from app.utils.cron import next_fire_times, schedule_problem
 from app.utils.directory_excludes import normalize_directory_patterns
 
@@ -615,6 +617,7 @@ async def _get_all_targets_for_export(db: aiosqlite.Connection) -> list[dict]:
         t = dict(row)
         t["config"] = _redact_export_config(decrypt_config(t.get("config", "{}"), str(config.config_dir)))
         t["enabled"] = bool(t.get("enabled", 1))
+        t["integrity_policy"] = (await get_policy(db, t["id"])).model_dump()
         targets.append(t)
     return targets
 
@@ -980,6 +983,17 @@ async def import_config(
                     now,
                 ),
             )
+            if "integrity_policy" in t:
+                try:
+                    policy = IntegrityPolicy.model_validate(t["integrity_policy"])
+                except ValueError:
+                    warnings.append(f"Target '{name}': invalid integrity policy; existing policy retained")
+                else:
+                    await db.execute(
+                        "INSERT INTO target_integrity_policies(target_id,policy_json) VALUES (?,?) "
+                        "ON CONFLICT(target_id) DO UPDATE SET policy_json=excluded.policy_json",
+                        (tid, policy.model_dump_json()),
+                    )
             kept_ids.add(tid)
             restored["storage_targets"] += 1
             if ttype != "local" and not missing_secrets and not provider_errors:

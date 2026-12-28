@@ -101,6 +101,16 @@ class VerifyEngine:
         return self.lock_manager.is_backup_running() or self.lock_manager.is_restore_running()
 
     async def verify_all_targets(self, run_ids: dict[str, str] | None = None) -> dict:
+        """Explicit legacy trust-score verification, serialized with other operations."""
+        if self.is_backup_running() or not self.lock_manager.acquire_backup_lock("legacy-verification"):
+            await self._mark_runs(run_ids, "skipped", "Skipped: a backup or restore was in progress")
+            return {"status": "skipped", "reason": "backup_in_progress"}
+        try:
+            return await self._verify_all_locked(run_ids)
+        finally:
+            self.lock_manager.release_backup_lock()
+
+    async def _verify_all_locked(self, run_ids: dict[str, str] | None = None) -> dict:
         """Run verification against all enabled storage targets.
 
         Args:
@@ -110,11 +120,6 @@ class VerifyEngine:
 
         Returns a summary dict with per-target results and overall trust score.
         """
-        if self.is_backup_running():
-            logger.warning("Skipping verification: backup/restore in progress")
-            await self._mark_runs(run_ids, "skipped", "Skipped: a backup or restore was in progress")
-            return {"status": "skipped", "reason": "backup_in_progress"}
-
         if not self.backup_engine:
             logger.warning("Verification skipped: backup engine not available")
             await self._mark_runs(run_ids, "skipped", "Skipped: backup engine not available")

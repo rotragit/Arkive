@@ -73,10 +73,24 @@ def make_orchestrator(config, dumps: list[DumpResult], db_type: str = "postgres"
     backup_engine = MagicMock()
     backup_engine.init_repo = AsyncMock(return_value=True)
     backup_engine.backup = AsyncMock(
-        return_value={"status": "success", "snapshot_id": "abc", "total_bytes_processed": 1}
+        return_value={"status": "success", "snapshot_id": "abcdef12", "total_bytes_processed": 1}
     )
     backup_engine.forget = AsyncMock(return_value={"status": "success", "output": ""})
-    backup_engine.snapshots = AsyncMock(return_value=[{"id": "abc" * 10, "short_id": "abc", "size": 1}])
+
+    async def snapshots(target):
+        _, paths, excludes, tags = backup_engine.backup.await_args.args
+        return [
+            {
+                "id": "abcdef12" + "0" * 56,
+                "short_id": "abcdef12",
+                "size": 1,
+                "paths": paths,
+                "excludes": excludes,
+                "tags": tags,
+            }
+        ]
+
+    backup_engine.snapshots = AsyncMock(side_effect=snapshots)
     orch = BackupOrchestrator(
         discovery=discovery,
         db_dumper=dumper,

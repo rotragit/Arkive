@@ -461,6 +461,7 @@ export type SSEEventType =
   | 'verification:started'
   | 'verification:completed'
   | 'verification:failed'
+  | 'verification:status'
   | 'drill:started'
   | 'drill:completed'
   | 'notification'

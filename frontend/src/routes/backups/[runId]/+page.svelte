@@ -14,6 +14,7 @@
   import type { BackupStats, BackupTransfer } from '$lib/types';
   import BackupTransferDetails from '$lib/components/shared/BackupTransferDetails.svelte';
   import ExecutionSelection from './ExecutionSelection.svelte';
+  import BackupIntegrity from './BackupIntegrity.svelte';
   import type { BackupExecutionReport, BackupSnapshotEvidence, BackupRestoreSample } from '$lib/types';
 
   export let data: { runId: string };
@@ -145,7 +146,7 @@
 
   onMount(() => {
     refreshAll();
-    const timer = setInterval(() => { if (!run || run.status === 'running') void loadRun(); }, 5000);
+    const timer = setInterval(() => { void loadRun(); }, 5000);
     return () => clearInterval(timer);
   });
 
@@ -271,6 +272,7 @@
       </div>
     {/if}
 
+    <BackupIntegrity runId={data.runId} {targets} historicalTargets={report?.targets ?? []} busy={run.status === 'running' || run.integrity_busy === true} busyReason={run.integrity_busy_reason || ''} refresh={loadRun} />
     <ExecutionSelection {report} status={run.status} />
 
     <!-- Summary -->

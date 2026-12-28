@@ -164,6 +164,13 @@ async def lifespan(app: FastAPI):
             await db.commit()
             logger.warning("Cleaned %d stale job runs from previous shutdown", len(stale_runs))
 
+        await db.execute(
+            "UPDATE integrity_attempts SET status='incomplete', reason='Interrupted by server restart', "
+            "completed_at=? WHERE status='running'",
+            (datetime.now(UTC).isoformat(timespec="microseconds"),),
+        )
+        await db.commit()
+
         cursor = await db.execute("SELECT id FROM verification_runs WHERE status = 'running'")
         stale_verifications = await cursor.fetchall()
         if stale_verifications:

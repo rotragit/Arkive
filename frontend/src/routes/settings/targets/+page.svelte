@@ -4,6 +4,7 @@
 
 <script lang="ts">
 	import Header from '$lib/components/layout/Header.svelte';
+	import IntegrityPolicy from './IntegrityPolicy.svelte';
 	import { api } from '$lib/api/client';
 	import { addToast } from '$lib/stores/app';
 	import { formatBytes } from '$lib/utils/format';
@@ -251,7 +252,7 @@
 		</div>
 	{:else}
 		<div class="space-y-4">
-			{#each targets as target}
+			{#each targets as target (target.id)}
 				{@const ProviderIcon = getProviderIcon(target.type)}
 				<div class="card">
 					<div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -292,6 +293,7 @@
 							</button>
 						</div>
 					</div>
+					<IntegrityPolicy targetId={target.id} />
 				</div>
 			{/each}
 		</div>
