@@ -21,6 +21,7 @@ class CommandResult:
     stderr: str
     duration_seconds: float
     command: str
+    termination: str | None = None
 
 
 def _kill_process_group(pid: int) -> None:
@@ -147,6 +148,7 @@ async def run_command(
                     returncode=-2,
                     stdout="",
                     stderr="Command cancelled",
+                    termination="cancelled",
                     duration_seconds=round(duration, 2),
                     command=cmd_str,
                 )
@@ -193,6 +195,7 @@ async def run_command(
             returncode=-1,
             stdout="",
             stderr=f"Command timed out after {timeout}s",
+            termination="timeout",
             duration_seconds=round(duration, 2),
             command=cmd_str,
         )
@@ -203,6 +206,7 @@ async def run_command(
             returncode=-1,
             stdout="",
             stderr=str(e),
+            termination="execution_error",
             duration_seconds=round(duration, 2),
             command=cmd_str,
         )

@@ -224,3 +224,153 @@ async def test_lock_diagnostic_identifies_repository_check(context):
         assert (await service.periodic()).status == "deferred_busy"
     finally:
         service.lock.release_backup_lock()
+
+
+async def test_restic_diagnostics_persist_failure_and_success_warning(context, monkeypatch):
+    from app.services.backup_engine import BackupEngine
+    from app.utils.subprocess_runner import CommandResult
+
+    config, _, service = context
+    engine = BackupEngine(config)
+    monkeypatch.setattr(engine, "_get_password", AsyncMock(return_value="secret"))
+    service.engine = engine
+    target = {"id": "local", "type": "local", "config": {"path": "/unused"}}
+    policy = IntegrityPolicy(structural="daily")
+    secret = "https://user:private-password@example.invalid/?token=private-token"
+    outcomes = [
+        CommandResult(0, "", "", 1, "restic check"),
+        CommandResult(11, "", f"repository is already locked: {secret}", 1, "restic check"),
+        CommandResult(0, "", f"error while unlocking: {secret}", 1, "restic check"),
+    ]
+    run = AsyncMock(side_effect=outcomes)
+    monkeypatch.setattr("app.services.backup_engine.run_command", run)
+    assert service.lock.acquire_backup_lock("diagnostics-test")
+    try:
+
+        async def verify():
+            return await service.attempt(
+                target, None, "structural", "periodic", policy, lambda: service.repository(target, "structural")
+            )
+
+        assert await verify() == "passed"
+        async with connect_db(config.db_path) as db:
+            first_success = await last_success(db, "local", "structural")
+        assert await verify() == "failed"
+        async with connect_db(config.db_path) as db:
+            assert await last_success(db, "local", "structural") == first_success
+        assert await verify() == "passed"
+    finally:
+        service.lock.release_backup_lock()
+    async with connect_db(config.db_path) as db:
+        rows = await (
+            await db.execute("SELECT status,reason,evidence_json FROM integrity_attempts ORDER BY started_at,id")
+        ).fetchall()
+        assert await last_success(db, "local", "structural") != first_success
+    assert [row["status"] for row in rows] == ["passed", "failed", "passed"]
+    assert "restic_diagnostics" not in json.loads(rows[0]["evidence_json"])
+    for row, category, code in zip(rows[1:], ["repository_locked", "lock_cleanup_warning"], [11, 0], strict=True):
+        diagnostics = json.loads(row["evidence_json"])["restic_diagnostics"]
+        assert diagnostics[0]["category"] == category
+        assert diagnostics[0]["exit_code"] == code
+        assert diagnostics[0]["stage"] == "check"
+        assert f"rc={code}" in row["reason"]
+        assert "private-password" not in row["evidence_json"] + row["reason"]
+        assert "private-token" not in row["evidence_json"] + row["reason"]
+    assert run.await_count == 3
+
+
+async def test_snapshot_listing_failure_diagnostics_survive_legacy_api(context, monkeypatch):
+    from app.services.backup_engine import BackupEngine
+    from app.utils.subprocess_runner import CommandResult
+
+    config, _, service = context
+    engine = BackupEngine(config)
+    monkeypatch.setattr(engine, "_get_password", AsyncMock(return_value="secret"))
+    service.engine = engine
+    target = {"id": "local", "type": "local", "config": {"path": "/unused"}}
+    async with connect_db(config.db_path) as db:
+        row = (await service.rows(db, run_id="r", target_id="local"))[0]
+    run = AsyncMock(return_value=CommandResult(11, "", "repository is already locked", 1, "restic ls"))
+    monkeypatch.setattr("app.services.backup_engine.run_command", run)
+    assert service.lock.acquire_backup_lock("diagnostics-test")
+    try:
+        states = await service.run_target(target, row, PLAN, IntegrityPolicy(), "manual")
+    finally:
+        service.lock.release_backup_lock()
+    assert states == {"metadata": "failed", "sample": "snapshot_unavailable"}
+    async with connect_db(config.db_path) as db:
+        metadata = await (
+            await db.execute("SELECT reason,evidence_json FROM integrity_attempts WHERE kind='metadata'")
+        ).fetchone()
+    assert "rc=11" in metadata["reason"]
+    assert json.loads(metadata["evidence_json"])["restic_diagnostics"][0]["stage"] == "snapshots"
+
+
+async def test_prefetched_snapshot_failure_preserves_diagnostics(context):
+    from app.services.restic_diagnostics import diagnose
+    from app.utils.subprocess_runner import CommandResult
+
+    config, engine, service = context
+    async with connect_db(config.db_path) as db:
+        row = (await service.rows(db, run_id="r", target_id="local"))[0]
+    diagnostics = diagnose("snapshots", CommandResult(11, "", "locked", 1, "restic snapshots"))
+    assert service.lock.acquire_backup_lock("diagnostics-test")
+    try:
+        states = await service.run_target(
+            {"id": "local"}, row, PLAN, IntegrityPolicy(), "automatic", snapshots=[], snapshot_diagnostics=diagnostics
+        )
+    finally:
+        service.lock.release_backup_lock()
+    assert states["metadata"] == "snapshot_unavailable"
+    engine.list_snapshots.assert_not_awaited()
+    async with connect_db(config.db_path) as db:
+        metadata = await (
+            await db.execute("SELECT reason,evidence_json FROM integrity_attempts WHERE kind='metadata'")
+        ).fetchone()
+    assert "rc=11" in metadata["reason"]
+    assert json.loads(metadata["evidence_json"])["restic_diagnostics"][0]["category"] == "repository_locked"
+
+
+async def test_sample_restore_warning_keeps_hash_and_passed_status(context, monkeypatch):
+    from pathlib import Path
+
+    from app.services.backup_engine import BackupEngine
+    from app.utils.subprocess_runner import CommandResult
+
+    config, _, service = context
+    engine = BackupEngine(config)
+    service.engine = engine
+    monkeypatch.setattr(engine, "_get_password", AsyncMock(return_value="secret"))
+    async with connect_db(config.db_path) as db:
+        row = (await service.rows(db, run_id="r", target_id="local"))[0]
+    row["full_id"] = SNAP
+
+    async def run(cmd, **kwargs):
+        if cmd[1] == "ls":
+            return CommandResult(0, json.dumps({"type": "file", "path": "/data/file", "size": 3}), "", 1, "ls")
+        assert cmd[1] == "restore"
+        root = Path(next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--target=")))
+        file = root / "data/file"
+        file.parent.mkdir()
+        file.write_bytes(b"abc")
+        return CommandResult(0, "", "error while unlocking: private-backend", 1, "restore")
+
+    monkeypatch.setattr("app.services.backup_engine.run_command", run)
+    target = {"id": "local", "type": "local", "config": {"path": "/unused"}}
+    policy = IntegrityPolicy()
+    assert service.lock.acquire_backup_lock("diagnostics-test")
+    try:
+        assert (
+            await service.attempt(target, row, "sample", "manual", policy, lambda: service.sample(target, row, policy))
+            == "passed"
+        )
+    finally:
+        service.lock.release_backup_lock()
+    async with connect_db(config.db_path) as db:
+        attempt = await (await db.execute("SELECT reason,evidence_json FROM integrity_attempts")).fetchone()
+    evidence = json.loads(attempt["evidence_json"])
+    assert evidence["samples"][0]["sha256"] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert evidence["restic_diagnostics"][0]["category"] == "lock_cleanup_warning"
+    assert "rc=0" in attempt["reason"]
+    assert "private-backend" not in attempt["evidence_json"]
+    assert not list(config.restore_dir.iterdir())

@@ -20,6 +20,7 @@ When a version is tagged, its section here becomes the GitHub release notes
 - Experimental opt-in automatic Docker file backup for full and custom jobs, with fresh mount selection and incomplete-coverage warnings. Disabled by default.
 
 ### Fixed
+- Preserve structured Restic failure and lock-cleanup diagnostics in verification evidence, including command stage and exit code; keep successful checks distinct from cleanup warnings.
 - Apply watched-directory exclusions to file backups. Clear exact legacy suggested exclusion sets on upgrade and stop suggesting `*.log`; invalid saved patterns produce a partial run with a warning instead of preventing uploads.
 - Freeze manual sample scheduling eligibility and historical skip decisions; distinguish full-check satisfaction, deferred/idle periodic polls and actual verification failures. Improve integrity summaries, session counts, sample size controls, and safe diagnostic logging. Legacy manual samples remain visible but cannot postpone checks without recorded eligibility.
 - Refresh Backup Jobs on live events with polling fallback; show last start, completion, duration, next scheduled run and report link. Record actual per-target elapsed time and distinguish logical bytes from packed data added.

@@ -53,6 +53,7 @@ from app.services.mount_policies import apply_policies, parse_policies, policy_i
 from app.services.mysql_accounts import ACCOUNTS_DB_NAME, ACCOUNTS_KIND
 from app.services.notifier import Notifier
 from app.services.repo_paths import build_repo_path
+from app.services.restic_diagnostics import capture_diagnostics
 from app.services.retention import read_retention_settings
 from app.services.target_integrity import BAD, TargetIntegrity, get_policy
 from app.utils.directory_excludes import filter_explicit_sources, scoped_directory_excludes
@@ -869,13 +870,16 @@ class BackupOrchestrator:
 
             # Step 8b: Refresh snapshot cache
             observed_snapshots = {}
+            snapshot_diagnostics = {}
             await self._update_progress(run_id, "refreshing_snapshots")
             async with aiosqlite.connect(self.config.db_path) as db:
                 db.row_factory = aiosqlite.Row
                 for target in resolved_targets:
                     try:
-                        snapshots = await self.backup_engine.snapshots(target)
                         target_id = target.get("id", "")
+                        with capture_diagnostics() as diagnostics:
+                            snapshots = await self.backup_engine.snapshots(target)
+                        snapshot_diagnostics[target_id] = diagnostics
                         observed_snapshots[target_id] = snapshots
                         # The existing listing also supplies evidence for the run's
                         # own snapshot. Never infer that a planned path was read.
@@ -967,6 +971,7 @@ class BackupOrchestrator:
                             policies[target["id"]],
                             "automatic",
                             snapshots=observed_snapshots.get(target["id"]),
+                            snapshot_diagnostics=snapshot_diagnostics.get(target["id"], ()),
                             session_id=f"automatic:{run_id}",
                         )
                     )
