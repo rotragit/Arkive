@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiosqlite
+import pytest
 import yaml
 
 from app.core.config import ArkiveConfig
