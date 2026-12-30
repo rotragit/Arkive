@@ -16,15 +16,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiosqlite
-import pytest
 import yaml
 
 from app.core.config import ArkiveConfig
 from app.core.security import decrypt_config
 from app.services.cloud_manager import CloudManager
 from tests.conftest import auth_headers, do_setup
-
-pytestmark = pytest.mark.asyncio
 
 
 def _app(client):
@@ -578,13 +575,23 @@ async def test_delete_job_cascades_run_history(client):
     async with aiosqlite.connect(db_path) as db:
         await db.execute("INSERT INTO job_runs (id, job_id, status) VALUES ('r1', ?, 'success')", (job_id,))
         await db.execute("INSERT INTO job_run_databases (run_id, container_name, db_type) VALUES ('r1', 'c', 'pg')")
+        await db.execute("INSERT INTO backup_execution_reports VALUES ('r1', '{}')")
+        target_row = await db.execute("INSERT INTO job_run_targets (run_id, target_id) VALUES ('r1', 't1')")
+        await db.execute("INSERT INTO backup_snapshot_evidence VALUES (?, 'abc', '{}')", (target_row.lastrowid,))
+        await db.execute(
+            "INSERT INTO backup_restore_samples VALUES (?, 'v1', 'abc', 'now', '/data/file', 'hash')",
+            (target_row.lastrowid,),
+        )
         await db.commit()
     resp = await client.delete(f"/api/jobs/{job_id}", headers=auth_headers(api_key))
     assert resp.status_code == 200
     async with aiosqlite.connect(db_path) as db:
         runs = (await (await db.execute("SELECT COUNT(*) FROM job_runs")).fetchone())[0]
         dbs = (await (await db.execute("SELECT COUNT(*) FROM job_run_databases")).fetchone())[0]
-    assert runs == 0 and dbs == 0
+        reports = (await (await db.execute("SELECT COUNT(*) FROM backup_execution_reports")).fetchone())[0]
+        evidence = (await (await db.execute("SELECT COUNT(*) FROM backup_snapshot_evidence")).fetchone())[0]
+        samples = (await (await db.execute("SELECT COUNT(*) FROM backup_restore_samples")).fetchone())[0]
+    assert runs == 0 and dbs == 0 and reports == 0 and evidence == 0 and samples == 0
 
 
 async def test_deleted_target_no_longer_counts_toward_trust_score(client, tmp_path):

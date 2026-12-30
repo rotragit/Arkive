@@ -12,14 +12,16 @@ import re
 import secrets
 import uuid
 from datetime import UTC, datetime
+from typing import Literal
 from urllib.parse import urlencode
 
 import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from app.core.config import ArkiveConfig
 from app.core.dependencies import (
+    get_backup_engine,
     get_cloud_manager,
     get_config,
     get_db,
@@ -28,7 +30,10 @@ from app.core.dependencies import (
 )
 from app.core.security import decrypt_config, encrypt_config
 from app.models.targets import TargetCreate, TargetUpdate
+from app.services.integrity_policy import IntegrityPolicy
+from app.services.lock_manager import BackupLockManager
 from app.services.repo_paths import existing_remote, rclone_remote_name
+from app.services.target_integrity import TargetIntegrity, get_policy, policy_state
 from app.utils.mounts import ephemeral_path_reason, read_only_mount_for
 
 logger = logging.getLogger("arkive.api.targets")
@@ -1007,3 +1012,74 @@ async def oauth_complete(
         "needs_reauth": needs_reauth,
         **({"warning": rclone_error} if rclone_error else {}),
     }
+
+
+@router.get("/{target_id}/integrity-policy")
+async def get_integrity_policy(target_id: str, db: aiosqlite.Connection = Depends(get_db), config=Depends(get_config)):
+    if not await (await db.execute("SELECT id FROM storage_targets WHERE id=?", (target_id,))).fetchone():
+        raise HTTPException(404, "Target not found")
+    state = await policy_state(db, target_id)
+    lock = BackupLockManager(config.config_dir)
+    state["busy"] = lock.is_backup_running() or lock.is_restore_running()
+    state["busy_reason"] = lock.verification_conflict_message() if state["busy"] else None
+    return state
+
+
+@router.put("/{target_id}/integrity-policy")
+async def put_integrity_policy(target_id: str, policy: IntegrityPolicy, db: aiosqlite.Connection = Depends(get_db)):
+    if not await (await db.execute("SELECT id FROM storage_targets WHERE id=?", (target_id,))).fetchone():
+        raise HTTPException(404, "Target not found")
+    await db.execute(
+        "INSERT INTO target_integrity_policies(target_id, policy_json) VALUES (?,?) "
+        "ON CONFLICT(target_id) DO UPDATE SET policy_json=excluded.policy_json",
+        (target_id, policy.model_dump_json()),
+    )
+    await db.commit()
+    return await policy_state(db, target_id)
+
+
+class RepositoryVerificationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["structural", "full"]
+
+
+_integrity_tasks: set[asyncio.Task] = set()
+
+
+@router.post("/{target_id}/verify-repository", status_code=202)
+async def verify_repository(
+    target_id: str,
+    request: RepositoryVerificationRequest,
+    db: aiosqlite.Connection = Depends(get_db),
+    config=Depends(get_config),
+    engine=Depends(get_backup_engine),
+    event_bus=Depends(get_event_bus),
+):
+    if engine is None:
+        raise HTTPException(503, "Backup engine unavailable")
+    integrity = TargetIntegrity(config, engine)
+    target = await integrity.load_target(db, target_id)
+    if not target:
+        raise HTTPException(404, "Target unavailable or disabled")
+    policy = await get_policy(db, target_id)
+    if not integrity.lock.acquire_backup_lock(f"integrity-repository:{target_id}"):
+        message = integrity.lock.verification_conflict_message()
+        logger.info("Integrity verification request rejected (busy): %s", message)
+        raise HTTPException(409, message)
+
+    async def work():
+        try:
+            await integrity.attempt(
+                target, None, request.kind, "manual", policy, lambda: integrity.repository(target, request.kind)
+            )
+        except Exception as exc:
+            logger.warning("Repository verification failed (%s)", type(exc).__name__)
+        finally:
+            integrity.lock.release_backup_lock()
+            if event_bus:
+                await event_bus.publish("verification:completed", {"target_id": target_id, "origin": "manual"})
+
+    task = asyncio.create_task(work())
+    _integrity_tasks.add(task)
+    task.add_done_callback(_integrity_tasks.discard)
+    return {"status": "started", "target_id": target_id, "kind": request.kind}

@@ -25,6 +25,9 @@ async def test_init_db(db_path):
     expected = [
         "activity_log",
         "backup_jobs",
+        "backup_execution_reports",
+        "backup_snapshot_evidence",
+        "backup_restore_samples",
         "discovered_containers",
         "job_run_databases",
         "job_run_targets",
@@ -264,6 +267,11 @@ async def test_migration_10_clears_only_exact_legacy_suggestion_sets(db_path, mo
         ("[]", 1, None),
     ]
     async with aiosqlite.connect(db_path) as db:
+        # The stock v0.7.7 installation did not contain the development tables.
+        await db.execute("DROP TRIGGER cleanup_target_integrity")
+        for table in ("integrity_attempts", "target_integrity_policies", "backup_restore_samples",
+                      "backup_snapshot_evidence", "backup_execution_reports"):
+            await db.execute(f"DROP TABLE {table}")
         await db.executemany(
             "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, ?)",
             [(str(i), f"/data/{i}", f"Dir {i}", patterns, enabled) for i, (patterns, enabled, _) in enumerate(cases)],
@@ -282,3 +290,36 @@ async def test_migration_10_clears_only_exact_legacy_suggestion_sets(db_path, mo
     async with aiosqlite.connect(db_path) as db:
         cursor = await db.execute("SELECT exclude_patterns FROM watched_directories WHERE id = '0'")
         assert (await cursor.fetchone())[0] == '["*.log"]'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extended", [False, True])
+async def test_schema9_alignment_preserves_only_already_active_filters(tmp_path, monkeypatch, extended):
+    from app.core.database import MIGRATIONS, init_db, run_migrations
+
+    path = tmp_path / "alignment.db"
+    with monkeypatch.context() as legacy:
+        legacy.delitem(MIGRATIONS, 10)
+        await init_db(path)
+        await run_migrations(path)
+    async with aiosqlite.connect(path) as db:
+        if not extended:
+            await db.execute("DROP TRIGGER cleanup_target_integrity")
+            for table in ("integrity_attempts", "target_integrity_policies", "backup_restore_samples",
+                          "backup_snapshot_evidence", "backup_execution_reports"):
+                await db.execute(f"DROP TABLE {table}")
+        await db.execute(
+            "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, 1)",
+            ("a", "/data/a", "A", '["*.log"]'),
+        )
+        await db.commit()
+    for _ in range(2):
+        await init_db(path)
+        await run_migrations(path)
+        async with aiosqlite.connect(path) as db:
+            cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+            assert (await cursor.fetchone())[0] == 10
+            cursor = await db.execute("SELECT exclude_patterns FROM watched_directories WHERE id = 'a'")
+            assert (await cursor.fetchone())[0] == ('["*.log"]' if extended else "[]")
+            cursor = await db.execute("PRAGMA integrity_check")
+            assert (await cursor.fetchone())[0] == "ok"

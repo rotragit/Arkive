@@ -66,6 +66,7 @@ nav:
       - Finish protecting this server: setup-checklist.md
   - Configure:
       - Storage providers: storage-providers.md
+      - Target integrity verification: target-integrity.md
       - Notifications: notifications.md
       - Overdue backups and heartbeat: monitoring.md
   - Recover:

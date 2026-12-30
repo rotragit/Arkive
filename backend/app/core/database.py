@@ -94,6 +94,65 @@ CREATE TABLE IF NOT EXISTS job_run_targets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_job_run_targets_run_id ON job_run_targets(run_id);
+CREATE INDEX IF NOT EXISTS idx_job_run_targets_target_snapshot ON job_run_targets(target_id, snapshot_id);
+
+-- Immutable file selection captured before the first upload. Older runs have no report.
+CREATE TABLE IF NOT EXISTS backup_execution_reports (
+    run_id TEXT PRIMARY KEY REFERENCES job_runs(id) ON DELETE CASCADE,
+    plan_json TEXT NOT NULL
+);
+
+-- Snapshot metadata observed during the normal post-backup refresh.
+CREATE TABLE IF NOT EXISTS backup_snapshot_evidence (
+    run_target_id INTEGER PRIMARY KEY REFERENCES job_run_targets(id) ON DELETE CASCADE,
+    snapshot_id TEXT NOT NULL,
+    metadata_json TEXT NOT NULL
+);
+
+-- Evidence from the existing sample restore check, not a full snapshot verification.
+CREATE TABLE IF NOT EXISTS backup_restore_samples (
+    run_target_id INTEGER NOT NULL REFERENCES job_run_targets(id) ON DELETE CASCADE,
+    verification_id TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    checked_at TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    PRIMARY KEY (run_target_id, verification_id)
+);
+CREATE INDEX IF NOT EXISTS idx_backup_restore_samples_latest
+    ON backup_restore_samples(run_target_id, checked_at DESC);
+
+
+-- Policies are separate from credentials and immutable attempt history.
+CREATE TABLE IF NOT EXISTS target_integrity_policies (
+    target_id TEXT PRIMARY KEY REFERENCES storage_targets(id) ON DELETE CASCADE,
+    policy_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS integrity_attempts (
+    id TEXT PRIMARY KEY,
+    run_target_id INTEGER REFERENCES job_run_targets(id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL,
+    snapshot_id TEXT,
+    kind TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    policy_json TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    duration_seconds REAL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    evidence_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_integrity_attempt_target_kind
+    ON integrity_attempts(target_id, kind, status, completed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_integrity_attempt_run_target
+    ON integrity_attempts(run_target_id, started_at);
+CREATE TRIGGER IF NOT EXISTS cleanup_target_integrity AFTER DELETE ON storage_targets
+BEGIN
+    DELETE FROM target_integrity_policies WHERE target_id = OLD.id;
+    DELETE FROM integrity_attempts WHERE target_id = OLD.id AND run_target_id IS NULL;
+END;
+
 
 CREATE TABLE IF NOT EXISTS job_run_databases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -414,8 +473,13 @@ async def run_migrations(db_path: str | Path) -> int:
 
         for version in pending:
             try:
-                for sql in MIGRATIONS[version]:
-                    await db.execute(sql)
+                if version == 10 and current == 9:
+                    cursor = await db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                    tables = {row[0] for row in await cursor.fetchall()}
+                    await _apply_exclusion_upgrade(db, tables)
+                else:
+                    for sql in MIGRATIONS[version]:
+                        await db.execute(sql)
                 await db.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
             except Exception as exc:
                 await db.rollback()
@@ -426,11 +490,37 @@ async def run_migrations(db_path: str | Path) -> int:
         return len(pending)
 
 
+async def _apply_exclusion_upgrade(db, tables: set[str]) -> None:
+    legacy_extended = {
+        "backup_execution_reports", "backup_snapshot_evidence", "backup_restore_samples",
+        "target_integrity_policies", "integrity_attempts",
+    } <= tables
+    if legacy_extended:
+        logger.info("Preserving already active directory exclusions from legacy development schema 9")
+    else:
+        for sql in MIGRATIONS[10]:
+            await db.execute(sql)
+
+
 async def init_db(db_path: str | Path) -> Path:
     """Initialize the database with schema and WAL mode."""
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(db_path) as db:
+        # The old development build already honored directory filters but used
+        # schema 9. Distinguish it before SCHEMA_SQL creates the extension tables.
+        # Apply/record migration 10 atomically before creating those tables so a
+        # crash during startup cannot misclassify a stock schema-9 database later.
+        await db.execute("BEGIN EXCLUSIVE")
+        cursor = await db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        tables = {row[0] for row in await cursor.fetchall()}
+        if "schema_version" in tables and 10 in MIGRATIONS:
+            cursor = await db.execute("SELECT MAX(version) FROM schema_version")
+            version = (await cursor.fetchone())[0]
+            if version == 9:
+                await _apply_exclusion_upgrade(db, tables)
+                await db.execute("INSERT INTO schema_version (version) VALUES (10)")
+        await db.commit()
         await db.executescript(SCHEMA_SQL)
         await db.commit()
     logger.info("Database initialized at %s", db_path)

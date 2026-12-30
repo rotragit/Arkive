@@ -11,6 +11,9 @@
 	import ConfirmDangerModal from '$lib/components/ui/ConfirmDangerModal.svelte';
 	import StatusBadge from '$lib/components/shared/StatusBadge.svelte';
 	import { describeCron } from '$lib/utils/schedule';
+	import { subscribe as sseSubscribe } from '$lib/stores/sse';
+	import { formatDuration } from '$lib/utils/format';
+	import { formatDateTime } from '$lib/utils/date';
 	import {
 		JOB_TYPES,
 		JOB_TYPE_LABELS,
@@ -24,6 +27,9 @@
 	let error = '';
 	let showAdd = false;
 	let runningJob = '';
+	let refreshing = false;
+	let refreshPending = false;
+	let disposed = false;
 
 	let newName = '';
 	let newType = 'full';
@@ -33,15 +39,43 @@
 	let deleteConfirmOpen = false;
 	let deleteConfirmName = '';
 
-	onMount(async () => {
+	// SSE gives immediate updates; polling also recovers a missed terminal
+	// event (disconnect, browser sleep, or a run started elsewhere).
+	// Serialize requests so an older running state cannot overwrite a result.
+	async function refreshJobs() {
+		if (disposed) return;
+		if (refreshing) { refreshPending = true; return; }
+		refreshing = true;
 		try {
-			const result = await api.listJobs();
-			jobs = result.items || result.jobs || [];
-		} catch (e: any) {
-			console.error(e);
-			error = e.message || 'Failed to load backup jobs';
-		}
-		loading = false;
+			do {
+				refreshPending = false;
+				try {
+					const result = await api.listJobs();
+					if (disposed) return;
+					jobs = result.items || result.jobs || [];
+					error = '';
+				} catch (e: any) {
+					if (!disposed) error = e.message || 'Failed to load backup jobs';
+				}
+				loading = false;
+			} while (refreshPending && !disposed);
+		} finally { refreshing = false; }
+	}
+
+	onMount(() => {
+		const unsub = [
+			sseSubscribe('backup:started', refreshJobs),
+			sseSubscribe('backup:completed', refreshJobs),
+			sseSubscribe('backup:failed', refreshJobs),
+			sseSubscribe('backup:cancelled', refreshJobs),
+		];
+		const timer = setInterval(refreshJobs, 5000);
+		void refreshJobs();
+		return () => {
+			disposed = true;
+			clearInterval(timer);
+			unsub.forEach(fn => fn());
+		};
 	});
 
 	async function addJob() {
@@ -50,8 +84,7 @@
 			addToast({ type: 'success', message: `Job "${newName}" created` });
 			showAdd = false;
 			newName = '';
-			const result = await api.listJobs();
-			jobs = result.items || result.jobs || [];
+			await refreshJobs();
 		} catch (e: any) {
 			addToast({ type: 'error', message: e.message });
 		}
@@ -68,6 +101,8 @@
 			job.enabled = prev;
 			jobs = jobs;
 			addToast({ type: 'error', message: e.message });
+		} finally {
+			void refreshJobs();
 		}
 	}
 
@@ -79,6 +114,8 @@
 		} catch (e: any) {
 			addToast({ type: 'error', message: e.message });
 		}
+		// The trigger HTTP response is not a terminal backup result.
+		await refreshJobs();
 		runningJob = '';
 	}
 
@@ -95,6 +132,7 @@
 			deleteConfirmId = '';
 			deleteConfirmOpen = false;
 			addToast({ type: 'success', message: 'Job deleted' });
+			void refreshJobs();
 		} catch (e: any) {
 			addToast({ type: 'error', message: e.message });
 		}
@@ -119,7 +157,8 @@
 	{/if}
 
 	<div class="flex items-center justify-between">
-		<p class="text-sm text-text-secondary">{jobs.length} backup job{jobs.length !== 1 ? 's' : ''}</p>
+		<div><p class="text-sm text-text-secondary">{jobs.length} backup job{jobs.length !== 1 ? 's' : ''}</p>
+		<p class="text-xs text-text-muted">Times shown in your browser's local time zone. Updates automatically.</p></div>
 		<button on:click={() => showAdd = !showAdd} class="btn-primary text-sm">{showAdd ? 'Cancel' : 'Add Job'}</button>
 	</div>
 
@@ -178,6 +217,9 @@
 								{#if job.last_run?.status}
 									<span class="text-xs text-text-secondary">Last run:</span>
 									<StatusBadge status={job.last_run.status} size="sm" />
+									{#if job.last_run.status === 'running' && job.last_run.phase === 'verifying'}
+										<span class="text-xs text-text-secondary">Verifying</span>
+									{/if}
 								{/if}
 							</div>
 							<p class="text-xs text-text-secondary">
@@ -186,6 +228,18 @@
 								<code class="font-mono">{job.schedule}</code>
 							</p>
 							<p class="text-xs text-text-secondary mt-0.5">{describeCron(job.schedule)}</p>
+							<div class="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-xs text-text-secondary">
+								<span>Last started: <span class="text-text">{job.last_run?.started_at ? formatDateTime(job.last_run.started_at) : 'Never'}</span></span>
+								{#if job.last_run?.completed_at}<span>Completed: <span class="text-text">{formatDateTime(job.last_run.completed_at)}</span></span>{/if}
+								{#if job.last_run?.duration_seconds != null}<span>Duration: <span class="text-text">{formatDuration(job.last_run.duration_seconds)}</span></span>{/if}
+								<span>Next scheduled run: <span class="text-text">{!job.enabled ? 'Paused' : job.next_run ? formatDateTime(job.next_run) : 'Unavailable'}</span></span>
+								{#if job.last_run?.id}
+									<a class="text-accent hover:underline" href={'/backups/' + encodeURIComponent(job.last_run.id)}>View execution report</a>
+								{/if}
+							</div>
+							{#if job.last_run?.error_message && job.last_run.status !== 'success'}
+								<p class="text-xs text-warning mt-2 whitespace-pre-wrap wrap-break-word">{job.last_run.error_message}</p>
+							{/if}
 						</div>
 						<div class="flex items-center gap-3 shrink-0">
 							<FormToggle
@@ -195,10 +249,10 @@
 							/>
 							<button
 								on:click={() => runNow(job)}
-								disabled={runningJob === job.id}
+								disabled={runningJob === job.id || job.last_run?.status === 'running'}
 								class="btn-secondary text-xs disabled:opacity-50"
 							>
-								{runningJob === job.id ? 'Running...' : 'Run Now'}
+								{runningJob === job.id || job.last_run?.status === 'running' ? 'Running...' : 'Run Now'}
 							</button>
 							<button on:click={() => openDeleteConfirm(job)} class="-m-1.5 p-1.5 rounded text-text-secondary hover:text-danger" aria-label="Delete {job.name}">
 								<svg class="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>

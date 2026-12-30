@@ -70,12 +70,28 @@ def make_orchestrator(config, *, discovery=None, db_dumper=None, backup_result=N
         return_value=backup_result
         or {
             "status": "success",
-            "snapshot_id": "abc",
+            "snapshot_id": "abcdef12",
             "total_bytes_processed": 1024,
         }
     )
     backup_engine.forget = AsyncMock(return_value={"status": "success", "output": ""})
-    backup_engine.snapshots = AsyncMock(return_value=[{"id": "abc" * 10, "short_id": "abc", "size": 1}])
+
+    async def snapshots(target):
+        _, paths, excludes, tags = next(
+            c.args for c in reversed(backup_engine.backup.await_args_list) if c.args[0]["id"] == target["id"]
+        )
+        return [
+            {
+                "id": "abcdef12" + "0" * 56,
+                "short_id": "abcdef12",
+                "size": 1,
+                "paths": paths,
+                "excludes": excludes,
+                "tags": tags,
+            }
+        ]
+
+    backup_engine.snapshots = AsyncMock(side_effect=snapshots)
 
     flash = MagicMock()
     flash.backup = AsyncMock(return_value=SimpleNamespace(status=flash_status, size_bytes=5, error=None))
@@ -132,7 +148,7 @@ async def test_transfer_progress_and_target_stats_reach_run_api(config, target_s
         assert run["progress"]["transfer"] == transfer
         assert run["progress"]["phase"] == f"uploading:{target['name']}"
         seen_targets.append(target["id"])
-        return {"status": target_status, "snapshot_id": "abc123", "total_bytes_processed": 4096, "stats": stats}
+        return {"status": target_status, "snapshot_id": "abcdef12", "total_bytes_processed": 4096, "stats": stats}
 
     orch.backup_engine.backup.side_effect = backup
     await orch.run_backup("job-flash", run_id="r-stats")
@@ -436,7 +452,7 @@ async def test_restic_partial_snapshot_marks_run_partial(config):
         config,
         backup_result={
             "status": "partial",
-            "snapshot_id": "abc",
+            "snapshot_id": "abcdef12",
             "total_bytes_processed": 10,
             "error": "Some files could not be read: /x: permission denied",
         },
@@ -550,7 +566,7 @@ async def test_notification_event_matches_outcome(config):
         config,
         backup_result={
             "status": "partial",
-            "snapshot_id": "abc",
+            "snapshot_id": "abcdef12",
             "total_bytes_processed": 10,
             "error": "Some files could not be read: /x",
         },
@@ -753,3 +769,48 @@ async def test_partial_dump_files_are_excluded_from_snapshots(config):
     excludes = orch.backup_engine.backup.await_args.args[2]
     assert f"{config.dump_dir}/*.partial" in excludes
     assert "*.partial" not in excludes  # user files named *.partial elsewhere are kept
+
+
+@pytest.mark.asyncio
+async def test_integrity_alone_causes_partial_and_recovers(config):
+    from pathlib import Path
+
+    from app.services.integrity_policy import IntegrityPolicy
+
+    orch = make_orchestrator(config)
+    orch.backup_engine.sample_files = AsyncMock(return_value=[{"path": "/data/file", "size": 3}])
+
+    async def restore(target, snapshot_id, paths, restore_to):
+        file = Path(restore_to) / "data" / "file"
+        file.parent.mkdir()
+        file.write_bytes(b"abc")
+        return {"status": "success"}
+
+    orch.backup_engine.restore = AsyncMock(side_effect=restore)
+    async with aiosqlite.connect(config.db_path) as db:
+        await db.execute(
+            "INSERT INTO target_integrity_policies VALUES (?,?)",
+            ("t1", IntegrityPolicy(sample="every_backup").model_dump_json()),
+        )
+        await db.commit()
+    assert (await orch.run_backup("job-flash", run_id="integrity-good"))["status"] == "success"
+    orch.backup_engine.sample_files.return_value = []
+    assert (await orch.run_backup("job-flash", run_id="integrity-incomplete"))["status"] == "partial"
+    assert (await _run_row(config, "integrity-incomplete"))["error_message"] == (
+        "Backup completed with problems (Local: integrity verification sample: incomplete)"
+    )
+    orch.backup_engine.sample_files.return_value = [{"path": "/data/file", "size": 3}]
+    orch.backup_engine.restore.side_effect = None
+    orch.backup_engine.restore.return_value = {"status": "failed"}
+    assert (await orch.run_backup("job-flash", run_id="integrity-failed"))["status"] == "partial"
+    assert (await _run_row(config, "integrity-failed"))["error_message"] == (
+        "Backup completed with problems (Local: integrity verification sample: failed)"
+    )
+    orch.backup_engine.restore.side_effect = restore
+    assert (await orch.run_backup("job-flash", run_id="integrity-recovered"))["status"] == "success"
+    async with aiosqlite.connect(config.db_path) as db:
+        row = await (
+            await db.execute("SELECT status,snapshot_id FROM job_run_targets WHERE run_id='integrity-incomplete'")
+        ).fetchone()
+        assert row == ("success", "abcdef12")
+    assert not orch.lock_manager.is_backup_running()

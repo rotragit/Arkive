@@ -26,17 +26,27 @@ from tests.fakes.fake_docker import create_fake_docker_client
 def _mock_backup_engine(engine: BackupEngine) -> BackupEngine:
     """Patch backup engine to succeed without real restic."""
 
+    written = {}
+
     async def _fake_init_repo(target):
         return True
 
     async def _fake_backup(target, paths, excludes=None, tags=None, cancel_check=None, **kwargs):
+        written[target["id"]] = {
+            "id": "abc12345" + "0" * 56,
+            "short_id": "abc12345",
+            "paths": paths,
+            "excludes": excludes or [],
+            "tags": tags or [],
+            "size": 1024,
+        }
         return {"status": "success", "snapshot_id": "abc12345", "total_bytes_processed": 1024, "files_new": 2}
 
     async def _fake_forget(target, **kwargs):
         return {"status": "success"}
 
     async def _fake_snapshots(target):
-        return []
+        return [written[target["id"]]] if target["id"] in written else []
 
     engine.init_repo = _fake_init_repo
     engine.backup = _fake_backup

@@ -315,13 +315,17 @@ _HISTORY_COLUMNS = (
     " jr.started_at AS run_started, jr.status AS run_status"
 )
 # A database's rows: by identity, or (rows from before db_key existed) by
-# container and name, matched further in Python. Each slice below is an
-# equality match on an index over (group, status, shrink_flagged), whose
-# entries are in row id, i.e. insertion (time), order: no scan, no sort.
+# container and name, matched further in Python. Each slice fixes the leading
+# index columns, so descending index order is also descending row-id order.
+# Make the access path explicit: different SQLite planners may otherwise
+# choose a join order or an index that requires sorting the history.
 # shrink_flagged is 1 or NULL, and only successful dumps are flagged.
 _HISTORY_GROUPS = (
-    "jrd.db_key = :key",
-    "jrd.db_key IS NULL AND jrd.container_name = :container AND COALESCE(jrd.db_name, '') = :name",
+    ("jrd.db_key = :key", "idx_job_run_databases_key"),
+    (
+        "jrd.db_key IS NULL AND jrd.container_name = :container AND COALESCE(jrd.db_name, '') = :name",
+        "idx_job_run_databases_legacy",
+    ),
 )
 # The newest HISTORY_RECORDS of each kind, and the newest dump a snapshot holds.
 _HISTORY_SLICES = (
@@ -337,13 +341,23 @@ _HISTORY_SLICES = (
     )
     for flag in ("IS NULL", "= 1")
 )
-# Built from the constants above only; all values are bound parameters.
-_HISTORY_SQL = " UNION ".join(
-    f"SELECT * FROM (SELECT {_HISTORY_COLUMNS} FROM job_run_databases jrd"  # nosec B608
-    f" JOIN job_runs jr ON jr.id = jrd.run_id WHERE {group} AND {condition}"
-    f" AND (:exclude_run_id IS NULL OR jrd.run_id != :exclude_run_id) ORDER BY jrd.id DESC LIMIT {limit})"
-    for group in _HISTORY_GROUPS
+# Collect only primary keys from each indexed, bounded slice. UNION ALL avoids
+# the merge sorts some SQLite versions choose for UNION of complete dump rows.
+# IN removes overlapping IDs (the as-of dump may also be in recent history).
+# The outer lookup fetches each selected dump once through its primary key.
+_HISTORY_IDS = " UNION ALL ".join(
+    "SELECT id FROM (SELECT jrd.id FROM job_run_databases jrd"  # nosec B608
+    f" INDEXED BY {index} CROSS JOIN job_runs jr ON jr.id = jrd.run_id WHERE {group} AND {condition}"
+    " AND (:exclude_run_id IS NULL OR jrd.run_id != :exclude_run_id)"
+    " ORDER BY jrd.id DESC"
+    f" LIMIT {limit})"
+    for group, index in _HISTORY_GROUPS
     for condition, limit in _HISTORY_SLICES
+)
+_HISTORY_SQL = (
+    f"SELECT {_HISTORY_COLUMNS} FROM job_run_databases jrd"  # nosec B608
+    " CROSS JOIN job_runs jr ON jr.id = jrd.run_id"
+    f" WHERE jrd.id IN ({_HISTORY_IDS})"
 )
 
 

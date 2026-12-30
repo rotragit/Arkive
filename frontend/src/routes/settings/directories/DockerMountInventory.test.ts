@@ -8,8 +8,10 @@ const existing = { id: 'a', path: '/data/app-a', label: 'App A', enabled: false,
 describe('Read-only Docker mount inventory', () => {
 	beforeEach(() => {
 		vi.spyOn(api, 'listDirectories').mockResolvedValue({ directories: [existing] });
+		vi.spyOn(api, 'getSettings').mockResolvedValue({ docker_mount_exclusions: '[]' } as any);
+		vi.spyOn(api, 'listJobs').mockResolvedValue({ jobs: [] });
 	});
-	afterEach(() => { vi.restoreAllMocks(); });
+	afterEach(() => { vi.restoreAllMocks(); localStorage.removeItem('arkive.mountView'); });
 
 	it('shows inaccessible mounts without changing watched directories', async () => {
 		const add = vi.spyOn(api, 'addDirectory');
@@ -25,6 +27,7 @@ describe('Read-only Docker mount inventory', () => {
 		render(Directories);
 		await screen.findByText('App A');
 		await fireEvent.click(screen.getByRole('button', { name: 'Scan Docker mounts' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /^List$/ }));
 		await screen.findByText('No verified mount mapping into Arkive');
 		expect(screen.getByText('stopped-app (exited) → /data (rw)')).toBeInTheDocument();
 		expect(screen.getByText('App A')).toBeInTheDocument();

@@ -93,7 +93,7 @@ const DEMO_JOBS = {
       exclude_patterns: [],
       include_databases: true,
       include_flash: true,
-      last_run: { started_at: new Date(Date.now() - 720000).toISOString(), status: 'success' },
+      last_run: { started_at: new Date(Date.now() - 720000).toISOString(), status: 'success', completed_at: new Date(Date.now() - 680000).toISOString(), duration_seconds: 40 },
       next_run: new Date(Date.now() + 7200000).toISOString(),
       created_at: '2026-01-15T10:00:00Z',
       updated_at: '2026-02-20T08:00:00Z',
@@ -109,7 +109,7 @@ const DEMO_JOBS = {
       exclude_patterns: [],
       include_databases: true,
       include_flash: true,
-      last_run: { started_at: new Date(Date.now() - 3600000).toISOString(), status: 'partial' },
+      last_run: { id: 'run-demo-1', started_at: new Date(Date.now() - 3600000).toISOString(), status: 'partial', completed_at: new Date(Date.now() - 3500000).toISOString(), duration_seconds: 100, error_message: 'One database was skipped' },
       next_run: new Date(Date.now() + 600000).toISOString(),
       created_at: '2026-01-15T10:00:00Z',
       updated_at: '2026-02-20T08:00:00Z',
@@ -125,7 +125,7 @@ const DEMO_JOBS = {
       exclude_patterns: [],
       include_databases: true,
       include_flash: true,
-      last_run: { started_at: new Date(Date.now() - 7200000).toISOString(), status: 'success' },
+      last_run: { started_at: new Date(Date.now() - 7200000).toISOString(), status: 'success', completed_at: new Date(Date.now() - 7150000).toISOString(), duration_seconds: 50 },
       next_run: new Date(Date.now() + 3600000).toISOString(),
       created_at: '2026-01-15T10:00:00Z',
       updated_at: '2026-02-20T08:00:00Z',
@@ -135,6 +135,7 @@ const DEMO_JOBS = {
 
 const DEMO_RUN_DETAIL = {
   progress: null,
+  execution_report: null,
   id: 'run-demo-1',
   job_id: 'job-db-dumps',
   job_name: 'DB Dumps',
@@ -391,6 +392,8 @@ const DEMO_CONTAINERS = {
 
 const DEMO_SETTINGS = {
   backup_timeout_minutes: 60,
+  automatic_docker_backup: false,
+  docker_mount_exclusions: '[]',
   encryption_password_set: true,
   api_key_set: true,
   server_name: 'tower',
@@ -1104,6 +1107,13 @@ export const mockApi = {
   },
   scanDirectories: async () => { await delay(1000); return { ...DEMO_DIRECTORIES, suggestions: DEMO_DIR_SUGGESTIONS, platform: 'unraid' }; },
 
+  updateDockerMountPolicies: async (expected: string, value: string) => {
+    await delay();
+    if (expected !== DEMO_SETTINGS.docker_mount_exclusions) throw new Error('Mount policies changed; reload them before saving');
+    DEMO_SETTINGS.docker_mount_exclusions = value;
+    return { value };
+  },
+  previewDockerMounts: async (_jobId: string) => ({ paths: ['/config/dumps'], additional: [], excludes: [], warnings: ['Demo only: live Docker coverage is unavailable'], automatic: false }),
   scanDockerMounts: async () => ({ container_count: 2, mapping_verified: true, mounts: [
     { type: 'bind', source: '/mnt/user/appdata/example', volume_name: null,
       arkive_path: '/mnt/user/appdata/example', status: 'accessible' as const,

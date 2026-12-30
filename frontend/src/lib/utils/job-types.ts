@@ -3,7 +3,8 @@
  *
  * Every job uploads a complete snapshot (dump folder + watched directories)
  * to the job's targets, or to all enabled targets when the job has none.
- * Types differ only in what is refreshed before the upload.
+ * With automatic Docker backup enabled, full jobs also select accessible mounts.
+ * Types otherwise differ in what is refreshed before the upload.
  */
 
 export type JobType = 'full' | 'db_dump' | 'flash';
@@ -17,14 +18,14 @@ export const JOB_TYPE_LABELS: Record<JobType, string> = {
 };
 
 export const JOB_TYPE_DESCRIPTIONS: Record<JobType, string> = {
-	full: 'Re-dumps all databases and re-archives the Unraid flash drive, then uploads a complete snapshot.',
+	full: 'Re-dumps all databases and re-archives the Unraid flash drive, then uploads a snapshot. Includes accessible Docker mounts when automatic backup is enabled.',
 	db_dump: 'Re-dumps databases only, then uploads a complete snapshot (the flash archive is not refreshed).',
 	flash: 'Re-archives the Unraid flash drive only, then uploads a complete snapshot (databases are not re-dumped).',
 };
 
 export const JOB_TYPES_OVERVIEW =
 	'Every job uploads a complete snapshot of the dump folder and your watched directories to its targets ' +
-	'(or to all enabled targets if none are selected). Types differ only in what is refreshed first.';
+	'(or to all enabled targets if none are selected). Full jobs also include discovered mounts if automatic Docker backup is enabled.';
 
 export function jobTypeLabel(type: string | null | undefined): string {
 	if (!type) return 'Unknown';

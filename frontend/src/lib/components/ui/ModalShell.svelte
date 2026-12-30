@@ -20,6 +20,7 @@
   export let maxWidth: string = 'max-w-lg';
   export let closeOnBackdrop: boolean = true;
   export let closeOnEscape: boolean = true;
+  export let closeDisabled: boolean = false;
   export let danger: boolean = false;
   let className: string = '';
   export { className as class };
@@ -33,6 +34,7 @@
   let wasOpen = false;
 
   function close() {
+    if (closeDisabled) return;
     open = false;
     dispatch('close');
   }
@@ -148,6 +150,7 @@
           <button
             type="button"
             on:click={close}
+            disabled={closeDisabled}
             class="-mr-1.5 p-1.5 rounded text-text-secondary hover:text-text hover:bg-bg-surface transition-colors"
             aria-label="Close modal"
           >

@@ -424,3 +424,41 @@ async def test_invalid_directory_exclusion_does_not_replace_existing_filters(cli
     assert rejected.status_code == 422
     listed = await client.get("/api/directories", headers=headers)
     assert listed.json()["directories"][0]["exclude_patterns"] == ["cache/"]
+
+
+async def test_mount_preview_requires_auth_and_existing_full_job(client):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    data = await do_setup(client)
+    headers = auth_headers(data["api_key"])
+    jobs = (await client.get("/api/jobs", headers=headers)).json()["jobs"]
+    full = next(job for job in jobs if job["type"] == "full")
+    dump = next(job for job in jobs if job["type"] == "db_dump")
+    base = "/api/directories/docker-mounts/preview/"
+    assert (await client.get(base + full["id"])).status_code in (401, 403)
+    assert (await client.get(base + "missing", headers=headers)).status_code == 404
+    assert (await client.get(base + full["id"], headers=headers)).status_code == 503
+    planner = AsyncMock(
+        return_value={
+            "paths": ["/config/dumps", "/data/app"],
+            "additional": ["/data/app"],
+            "excludes": ["/data/app/**/*.log"],
+            "warnings": [],
+            "automatic": True,
+        }
+    )
+    client._transport.app.state.orchestrator = SimpleNamespace(plan_file_sources=planner)
+    assert (await client.get(base + dump["id"], headers=headers)).status_code == 400
+    before = (await client.get("/api/directories", headers=headers)).json()
+    response = await client.get(base + full["id"], headers=headers)
+    assert response.status_code == 200
+    assert response.json()["additional"] == ["/data/app"]
+    assert response.json()["excludes"] == ["/data/app/**/*.log"]
+    planner.assert_awaited_once()
+    assert planner.await_args.args[1]["id"] == full["id"]
+    assert planner.await_args.kwargs == {"preview": True}
+    assert (await client.get("/api/directories", headers=headers)).json() == before
+    planner.side_effect = ValueError("Cannot enforce Docker mount exclusions")
+    response = await client.get(base + full["id"], headers=headers)
+    assert response.status_code == 422

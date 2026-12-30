@@ -22,8 +22,12 @@ from app.core.activity import log_activity
 from app.core.dependencies import get_cloud_manager, get_config, get_db, get_event_bus, require_auth
 from app.core.security import decrypt_config, decrypt_value, encrypt_config, encrypt_value, is_encrypted
 from app.services.freshness import ping_heartbeat
+from app.services.integrity_policy import IntegrityPolicy
+from app.services.mount_policies import SETTING as MOUNT_POLICY_SETTING
+from app.services.mount_policies import parse_policies
 from app.services.recovery_kit import build_recovery_kit
 from app.services.settings_store import DEFAULTS, get_setting, set_setting
+from app.services.target_integrity import get_policy
 from app.utils.cron import next_fire_times, schedule_problem
 from app.utils.directory_excludes import normalize_directory_patterns
 
@@ -73,7 +77,7 @@ _BOUNDED_INT_KEYS = {
     "dump_shrink_alert_percent": (0, 95),
     "dump_shrink_min_mb": (0, 1024 * 1024),
 }
-_BOOL_KEYS = {"restore_drill_enabled"}
+_BOOL_KEYS = {"restore_drill_enabled", "automatic_docker_backup"}
 _CHOICE_KEYS = {"dump_compression": {"none", "gzip"}}
 _HTTP_URL_RE = re.compile(r"^https?://[^\s/?#]+[^\s]*$")
 
@@ -84,6 +88,11 @@ def _validate_setting_value(key: str, value) -> str:
     Raises HTTPException(422) on invalid input. Shared by single/bulk update and
     config import so all write paths apply the same rules.
     """
+    if key == MOUNT_POLICY_SETTING:
+        try:
+            return json.dumps(parse_policies(value), ensure_ascii=True)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(422, f"Invalid Docker mount exclusions: {exc}") from exc
     if value is None:
         value = ""
     if isinstance(value, bool):
@@ -228,6 +237,8 @@ async def get_settings(db: aiosqlite.Connection = Depends(get_db)):
         "backup_timeout_minutes": _int_setting(
             values, "backup_timeout_minutes", int(DEFAULTS["backup_timeout_minutes"])
         ),
+        "automatic_docker_backup": values.get("automatic_docker_backup", "false") == "true",
+        MOUNT_POLICY_SETTING: values.get(MOUNT_POLICY_SETTING, "[]"),
         "heartbeat_url": values.get("heartbeat_url", DEFAULTS["heartbeat_url"]),
         "stale_backup_hours": _int_setting(values, "stale_backup_hours", 0),
         "dump_compression": values.get("dump_compression", DEFAULTS["dump_compression"]),
@@ -282,6 +293,8 @@ WRITABLE_SETTINGS = {
     "warn_disk_space_bytes",
     "bandwidth_limit",
     "backup_timeout_minutes",
+    "automatic_docker_backup",
+    MOUNT_POLICY_SETTING,
     "heartbeat_url",
     "stale_backup_hours",
     "dump_compression",
@@ -604,6 +617,7 @@ async def _get_all_targets_for_export(db: aiosqlite.Connection) -> list[dict]:
         t = dict(row)
         t["config"] = _redact_export_config(decrypt_config(t.get("config", "{}"), str(config.config_dir)))
         t["enabled"] = bool(t.get("enabled", 1))
+        t["integrity_policy"] = (await get_policy(db, t["id"])).model_dump()
         targets.append(t)
     return targets
 
@@ -850,6 +864,13 @@ async def import_config(
                 422, f"Invalid watched directory exclusions for {directory.get('path')!r}: {exc}"
             ) from exc
 
+    # Invalid mount policies must not be silently skipped during import.
+    policy_settings = [s for s in _section("settings") if s.get("key") == MOUNT_POLICY_SETTING]
+    if len(policy_settings) > 1 or any(s.get("encrypted") for s in policy_settings):
+        raise HTTPException(422, "Invalid or duplicate Docker mount exclusion setting")
+    for setting in policy_settings:
+        _validate_setting_value(MOUNT_POLICY_SETTING, setting.get("value"))
+
     # --- Settings ---
     for setting in _section("settings"):
         key = setting.get("key")
@@ -962,6 +983,17 @@ async def import_config(
                     now,
                 ),
             )
+            if "integrity_policy" in t:
+                try:
+                    policy = IntegrityPolicy.model_validate(t["integrity_policy"])
+                except ValueError:
+                    warnings.append(f"Target '{name}': invalid integrity policy; existing policy retained")
+                else:
+                    await db.execute(
+                        "INSERT INTO target_integrity_policies(target_id,policy_json) VALUES (?,?) "
+                        "ON CONFLICT(target_id) DO UPDATE SET policy_json=excluded.policy_json",
+                        (tid, policy.model_dump_json()),
+                    )
             kept_ids.add(tid)
             restored["storage_targets"] += 1
             if ttype != "local" and not missing_secrets and not provider_errors:

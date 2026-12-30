@@ -18,9 +18,6 @@ from app.services.cloud_manager import CloudManager, RcloneConfigError
 from app.utils.redact import redact_command
 from tests.conftest import auth_headers, do_setup
 
-pytestmark = pytest.mark.asyncio
-
-
 # ---------------------------------------------------------------------------
 # rclone config injection
 # ---------------------------------------------------------------------------

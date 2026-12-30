@@ -11,6 +11,7 @@ from app.services.scheduler import (
     SYSTEM_JOB_DISCOVERY,
     SYSTEM_JOB_HEALTH,
     SYSTEM_JOB_INTEGRITY_CHECK,
+    SYSTEM_JOB_INTEGRITY_VERIFY,
     SYSTEM_JOB_LOG_PRUNE,
     SYSTEM_JOB_RETENTION,
     ArkiveScheduler,
@@ -88,7 +89,7 @@ class TestSystemJobRegistration:
 
     def test_registers_the_fixed_system_jobs(self, scheduler):
         """_register_system_jobs registers discovery, retention, health, log prune,
-        integrity check, integrity verify and backup freshness."""
+        target integrity verification and backup freshness."""
         scheduler._register_system_jobs()
         ids = {job.id for job in scheduler.scheduler.get_jobs()}
         assert {
@@ -96,10 +97,10 @@ class TestSystemJobRegistration:
             "system_retention_cleanup",
             "system_health_check",
             "system_activity_log_prune",
-            "system_integrity_check",
             "system_integrity_verify",
             "system_backup_freshness",
         } <= ids
+        assert SYSTEM_JOB_INTEGRITY_CHECK not in ids
 
     def test_discovery_uses_cron_trigger(self, scheduler):
         """Discovery job must use CronTrigger."""
@@ -182,37 +183,13 @@ class TestSystemJobRegistration:
         fields = {f.name: f for f in trigger.fields}
         assert str(fields["hour"]) == "2"
 
-    def test_integrity_check_registered(self, scheduler):
-        """Integrity check job must be registered."""
+    def test_policy_scheduler_replaces_old_global_check(self, scheduler):
         jobs = self._get_registered_jobs(scheduler)
-        assert SYSTEM_JOB_INTEGRITY_CHECK in jobs
-
-    def test_integrity_check_uses_cron_trigger(self, scheduler):
-        """Integrity check job must use CronTrigger."""
-        jobs = self._get_registered_jobs(scheduler)
-        assert isinstance(jobs[SYSTEM_JOB_INTEGRITY_CHECK].trigger, CronTrigger)
-
-    def test_integrity_check_cron_day_of_week_sunday(self, scheduler):
-        """Integrity check job CronTrigger must fire on Sunday (day_of_week='sun')."""
-        jobs = self._get_registered_jobs(scheduler)
-        trigger = jobs[SYSTEM_JOB_INTEGRITY_CHECK].trigger
-        fields = {f.name: f for f in trigger.fields}
-        dow_str = str(fields["day_of_week"])
-        assert dow_str == "sun" or dow_str == "6"
-
-    def test_integrity_check_cron_hour_5(self, scheduler):
-        """Integrity check job CronTrigger must fire at hour=5."""
-        jobs = self._get_registered_jobs(scheduler)
-        trigger = jobs[SYSTEM_JOB_INTEGRITY_CHECK].trigger
-        fields = {f.name: f for f in trigger.fields}
-        assert str(fields["hour"]) == "5"
-
-    def test_integrity_check_cron_minute_0(self, scheduler):
-        """Integrity check job CronTrigger must fire at minute=0."""
-        jobs = self._get_registered_jobs(scheduler)
-        trigger = jobs[SYSTEM_JOB_INTEGRITY_CHECK].trigger
-        fields = {f.name: f for f in trigger.fields}
-        assert str(fields["minute"]) == "0"
+        assert SYSTEM_JOB_INTEGRITY_CHECK not in jobs
+        assert SYSTEM_JOB_INTEGRITY_VERIFY in jobs
+        trigger = jobs[SYSTEM_JOB_INTEGRITY_VERIFY].trigger
+        assert isinstance(trigger, IntervalTrigger)
+        assert trigger.interval.total_seconds() == 900
 
 
 # ---------------------------------------------------------------------------

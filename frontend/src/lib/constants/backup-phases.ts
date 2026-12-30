@@ -5,6 +5,7 @@ export const BACKUP_PHASES = [
   { key: 'uploading', label: 'Upload' },
   { key: 'retention_cleanup', label: 'Retention' },
   { key: 'refreshing_snapshots', label: 'Snapshots' },
+  { key: 'verifying', label: 'Verifying' },
 ] as const;
 
 export type BackupPhase = typeof BACKUP_PHASES[number];

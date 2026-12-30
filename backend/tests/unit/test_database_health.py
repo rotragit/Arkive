@@ -657,3 +657,51 @@ async def test_history_lookups_use_an_index(db):
     assert not [step for step in plan if re.match(r"SCAN (TABLE )?jrd", step) or "TEMP B-TREE FOR ORDER BY" in step]
     assert any("idx_job_run_databases_key" in step for step in plan)
     assert any("idx_job_run_databases_legacy" in step for step in plan)
+
+
+async def test_history_lookups_use_an_index_after_analyze(db):
+    """The access path must also hold with populated history and planner statistics."""
+    from app.services.database_health import _HISTORY_SQL
+
+    other = {**PG, "db_name": "other"}
+    for day in range(1, 25):
+        await add_run(db, f"keyed-{day}", day, [(PG, "success", MIB), (other, "success", MIB)])
+        await add_run(db, f"legacy-{day}", day, [(PG, "success", MIB)], keyed=False)
+    await db.execute("ANALYZE")
+    params = {
+        "key": PG_KEY,
+        "container": "app-db",
+        "name": "app",
+        "exclude_run_id": "keyed-24",
+        "uploaded_by": "2026-11-02T03:00:00Z",
+    }
+    cursor = await db.execute("EXPLAIN QUERY PLAN " + _HISTORY_SQL, params)
+    plan = [row[3] for row in await cursor.fetchall()]
+    assert not [step for step in plan if re.match(r"SCAN (TABLE )?jrd", step) or "TEMP B-TREE FOR ORDER BY" in step]
+    assert any("idx_job_run_databases_key" in step for step in plan)
+    assert any("idx_job_run_databases_legacy" in step for step in plan)
+
+    cursor = await db.execute(_HISTORY_SQL, params)
+    run_ids = {row[1] for row in await cursor.fetchall()}
+    expected = {f"keyed-{day}" for day in range(4, 24)} | {f"legacy-{day}" for day in range(5, 25)}
+    # The latest restorable dump for each group is older than its history window.
+    assert run_ids == expected | {"keyed-2", "legacy-2"}
+
+
+async def test_history_as_of_overlap_deduplicates_by_id(db):
+    """The as-of slice can select a dump already in the recent-history slice."""
+    from app.services.database_health import _HISTORY_SQL
+
+    await add_run(db, "keyed", 1, [(PG, "success", MIB)])
+    await add_run(db, "legacy", 2, [(PG, "success", MIB)], keyed=False)
+    params = {
+        "key": PG_KEY,
+        "container": "app-db",
+        "name": "app",
+        "exclude_run_id": None,
+        "uploaded_by": "2026-11-03T03:00:00Z",
+    }
+    cursor = await db.execute(_HISTORY_SQL, params)
+    rows = await cursor.fetchall()
+    assert len(rows) == 2
+    assert {row[1] for row in rows} == {"keyed", "legacy"}

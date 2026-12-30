@@ -33,7 +33,7 @@ def _kill_process_group(pid: int) -> None:
     try:
         if hasattr(os, "killpg"):
             # POSIX: kill entire process group
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            os.killpg(pid, signal.SIGKILL)
         else:
             # Windows: no process groups, kill single process only
             os.kill(pid, signal.SIGKILL)
@@ -73,6 +73,7 @@ async def run_command(
     # timeout/cancel we can kill the whole tree (parent + children).
     preexec = os.setsid if sys.platform != "win32" else None
     communicate_task = None
+    process = None
 
     try:
         process = await asyncio.create_subprocess_exec(
@@ -173,13 +174,19 @@ async def run_command(
             logger.debug("Command succeeded in %.2fs: %s", duration, cmd_str)
         return result
 
+    except asyncio.CancelledError:
+        if process is not None and process.pid is not None:
+            _kill_process_group(process.pid)
+            await process.wait()
+        raise
     except TimeoutError:
         duration = time.monotonic() - start
         logger.error("Command timed out after %ds: %s", timeout, cmd_str)
         try:
-            if process.pid is not None:
-                _kill_process_group(process.pid)
-            await process.wait()
+            if process is not None:
+                if process.pid is not None:
+                    _kill_process_group(process.pid)
+                await process.wait()
         except Exception:
             pass
         return CommandResult(

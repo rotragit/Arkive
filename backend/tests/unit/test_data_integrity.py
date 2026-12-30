@@ -75,14 +75,30 @@ def make_orchestrator(mock_config, snapshots_return=None):
     backup_engine.backup = AsyncMock(
         return_value={
             "status": "success",
-            "snapshot_id": "abc123",
+            "snapshot_id": "abcdef12",
             "total_bytes_processed": 1024,
         }
     )
     backup_engine.forget = AsyncMock(return_value={"status": "success", "output": ""})
-    if snapshots_return is None:
-        snapshots_return = []
-    backup_engine.snapshots = AsyncMock(return_value=snapshots_return)
+
+    async def snapshots(target):
+        _, paths, excludes, tags = next(
+            c.args for c in reversed(backup_engine.backup.await_args_list) if c.args[0]["id"] == target["id"]
+        )
+        return [
+            {
+                "id": "abcdef12" + "0" * 56,
+                "short_id": "abcdef12",
+                "size": 1,
+                "paths": paths,
+                "excludes": excludes,
+                "tags": tags,
+            }
+        ]
+
+    backup_engine.snapshots = (
+        AsyncMock(side_effect=snapshots) if snapshots_return is None else AsyncMock(return_value=snapshots_return)
+    )
 
     notifier = AsyncMock()
     notifier.send = AsyncMock()
@@ -889,7 +905,7 @@ class TestOrchestratorFailureHandling:
 
             result = await orchestrator.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
 
-        assert result["status"] == "success"
+        assert result["status"] == "partial"  # intentionally empty snapshot listing
         assert str(mock_config.dump_dir) in captured_paths["paths"]
         assert watched_path in captured_paths["paths"]
         assert watched_id not in captured_paths["paths"]
@@ -1207,3 +1223,375 @@ class TestDatabaseIntegrity:
             cursor = await db.execute("SELECT name FROM backup_jobs WHERE id = 'inj-test'")
             row = await cursor.fetchone()
             assert row[0] == malicious_name  # Stored literally, not executed
+
+
+class TestAutomaticDockerBackup:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "setting,job_type", [(None, "full"), ("false", "full"), ("true", "db_dump"), ("true", "flash")]
+    )
+    async def test_no_automatic_scan_when_disabled_or_non_full_job(self, db_path, mock_config, setting, job_type):
+        async with aiosqlite.connect(db_path) as db:
+            if setting is not None:
+                await db.execute("INSERT INTO settings (key, value) VALUES ('automatic_docker_backup', ?)", (setting,))
+            # Saved policies must not alter disabled automatic mode or other job types.
+            policy = {
+                "type": "bind",
+                "source": "/host/app",
+                "volume_name": None,
+                "excluded": True,
+                "exclude_patterns": [],
+            }
+            await db.execute(
+                "INSERT INTO settings (key, value) VALUES ('docker_mount_exclusions', ?)", (json.dumps([policy]),)
+            )
+            await db.execute("UPDATE backup_jobs SET type = ? WHERE id = 'job-1'", (job_type,))
+            await db.commit()
+        orchestrator = make_orchestrator(mock_config)
+        orchestrator._self_backup = AsyncMock()
+        orchestrator._internal_excludes = AsyncMock(return_value=[])
+        with patch("app.services.orchestrator.scan_mounts") as scan:
+            result = await orchestrator.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+        assert result["status"] == "success"
+        scan.assert_not_called()
+        assert orchestrator.backup_engine.backup.await_args.args[1] == [str(mock_config.dump_dir)]
+
+    @pytest.mark.asyncio
+    async def test_fresh_discovery_shared_by_targets_and_partial_coverage(
+        self, db_path, mock_config, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from app.services import mount_discovery
+
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        mock_config.config_dir = config_dir
+        mock_config.dump_dir = config_dir / "dumps"
+        mock_config.dump_dir.mkdir()
+        mock_config.restore_dir = config_dir / "restores"
+        mock_config.rclone_config = config_dir / "rclone.conf"
+        root = tmp_path / "apps"
+        manual = root / "manual"
+        auto = root / "auto"
+        (manual / "cache").mkdir(parents=True)
+        auto.mkdir()
+
+        def container(name, mounts):
+            return SimpleNamespace(id=name, name=name, status="running", attrs={"Mounts": mounts})
+
+        def mount(source, destination):
+            return {"Type": "bind", "Source": str(source), "Destination": str(destination)}
+
+        own = container("arkive", [mount("/host/apps", root)])
+        app = container("app", [mount("/host/apps/auto", "/data"), mount("/host/apps/manual/cache", "/cache")])
+        missing = container("missing", [mount("/external-not-mounted", "/data")])
+        containers = [own, app, missing]
+        docker = MagicMock()
+        docker.containers.list.side_effect = lambda **kwargs: list(containers)
+        monkeypatch.setattr(mount_discovery, "own_container_id", lambda: "arkive")
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute("INSERT INTO settings (key, value) VALUES ('automatic_docker_backup', 'true')")
+            await db.execute(
+                "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, 1)",
+                ("manual", str(manual), "Manual", json.dumps(["cache/"])),
+            )
+            await db.execute(
+                "INSERT INTO storage_targets (id, name, type, enabled, config) VALUES ('target-2', 'Second', 'local', 1, '{}')"
+            )
+            await db.commit()
+        orchestrator = make_orchestrator(mock_config)
+        orchestrator.backup_engine.docker_client = docker
+        orchestrator._self_backup = AsyncMock()
+        orchestrator._internal_excludes = AsyncMock(return_value=[])
+        result = await orchestrator.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+        assert result["status"] == "partial"
+        assert docker.containers.list.call_count == 1
+        assert orchestrator.backup_engine.backup.await_count == 2
+        for call in orchestrator.backup_engine.backup.await_args_list:
+            _, paths, excludes, _ = call.args
+            assert paths == [str(mock_config.dump_dir), str(manual), str(auto)]
+            assert f"{manual}/**/cache" in excludes
+        async with aiosqlite.connect(db_path) as db:
+            cursor = await db.execute("SELECT status, error_message FROM job_runs WHERE id = ?", (result["run_id"],))
+            row = await cursor.fetchone()
+            assert row[0] == "partial" and "/external-not-mounted" in row[1]
+            cursor = await db.execute("SELECT count(*) FROM watched_directories")
+            assert (await cursor.fetchone())[0] == 1
+        # A newly created container must be seen on the next run. Do not edit
+        # watched directories or recreate the orchestrator.
+        new = root / "new"
+        new.mkdir()
+        containers.remove(missing)
+        containers.append(container("new", [mount("/host/apps/new", "/data")]))
+        orchestrator.backup_engine.backup.reset_mock()
+        result = await orchestrator.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+        assert result["status"] == "success"
+        assert docker.containers.list.call_count == 2
+        for call in orchestrator.backup_engine.backup.await_args_list:
+            assert call.args[1] == [str(mock_config.dump_dir), str(manual), str(auto), str(new)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("docker_available", [True, False])
+    async def test_discovery_outage_is_partial(self, db_path, mock_config, docker_available):
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute("INSERT INTO settings (key, value) VALUES ('automatic_docker_backup', 'true')")
+            await db.commit()
+        orchestrator = make_orchestrator(mock_config)
+        orchestrator.backup_engine.docker_client = MagicMock() if docker_available else None
+        orchestrator._self_backup = AsyncMock()
+        orchestrator._internal_excludes = AsyncMock(return_value=[])
+        with patch("app.services.orchestrator.scan_mounts", side_effect=RuntimeError("offline")) as scan:
+            result = await orchestrator.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+        assert result["status"] == "partial"
+        assert scan.call_count == int(docker_available)
+        assert orchestrator.backup_engine.backup.await_args.args[1] == [str(mock_config.dump_dir)]
+
+    @pytest.mark.asyncio
+    async def test_unknown_repository_backend_fails_before_upload(self, db_path, mock_config, monkeypatch):
+        for key in list(os.environ):
+            if key.startswith("RCLONE_CONFIG_") or key == "RCLONE_ALIAS_REMOTE":
+                monkeypatch.delenv(key)
+        mock_config.rclone_config.write_text("[unknown]\ntype = crypt\nremote = another:backup\n")
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute("INSERT INTO settings (key, value) VALUES ('automatic_docker_backup', 'true')")
+            await db.execute(
+                "UPDATE storage_targets SET type = 'rclone', config = ? WHERE id = 'target-1'",
+                (json.dumps({"remote_name": "unknown", "remote_path": "test"}),),
+            )
+            await db.commit()
+        orchestrator = make_orchestrator(mock_config)
+        orchestrator._self_backup = AsyncMock()
+        with patch("app.services.orchestrator.scan_mounts") as scan:
+            result = await orchestrator.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+        assert result["status"] == "failed"
+        assert "unsupported rclone backend" in result["error"]
+        scan.assert_not_called()
+        orchestrator.backup_engine.backup.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_persistent_mount_exclusions_filter_manual_and_auto_sources(
+        self, db_path, mock_config, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from app.services import mount_discovery
+
+        root = tmp_path / "apps"
+        (root / "parent/secret").mkdir(parents=True)
+        (root / "parent/keep").mkdir()
+        (root / "auto").mkdir()
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        mock_config.config_dir = config_dir
+        mock_config.dump_dir = config_dir / "dumps"
+        mock_config.dump_dir.mkdir()
+        mock_config.rclone_config = config_dir / "rclone.conf"
+        mock_config.restore_dir = config_dir / "restores"
+
+        def container(name, mounts):
+            return SimpleNamespace(id=name, name=name, status="running", attrs={"Mounts": mounts})
+
+        def mount(source, destination):
+            return {"Type": "bind", "Source": str(source), "Destination": str(destination)}
+
+        docker = MagicMock()
+        docker.containers.list.return_value = [
+            container("arkive", [mount("/host/apps", root)]),
+            container(
+                "app",
+                [
+                    mount("/host/apps/parent", "/data"),
+                    mount("/host/apps/parent/secret", "/secret"),
+                    mount("/host/apps/auto", "/auto"),
+                    mount("/unavailable", "/external"),
+                ],
+            ),
+        ]
+        monkeypatch.setattr(mount_discovery, "own_container_id", lambda: "arkive")
+
+        def policy(source, excluded, patterns):
+            return {
+                "type": "bind",
+                "source": source,
+                "volume_name": None,
+                "excluded": excluded,
+                "exclude_patterns": patterns,
+            }
+
+        policies = [
+            policy("/host/apps/parent/secret", True, []),
+            policy("/unavailable", True, []),
+            policy("/host/apps/auto", False, ["*.tmp"]),
+        ]
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute("INSERT INTO settings (key, value) VALUES ('automatic_docker_backup', 'true')")
+            await db.execute(
+                "INSERT INTO settings (key, value) VALUES ('docker_mount_exclusions', ?)", (json.dumps(policies),)
+            )
+            await db.execute(
+                "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, 1)",
+                ("parent", str(root / "parent"), "Parent", "[]"),
+            )
+            await db.execute(
+                "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, 1)",
+                ("secret", str(root / "parent/secret"), "Secret", "[]"),
+            )
+            await db.execute(
+                "INSERT INTO storage_targets (id, name, type, enabled, config) VALUES ('target-2', 'Second', 'local', 1, '{}')"
+            )
+            await db.commit()
+        orch = make_orchestrator(mock_config)
+        orch.backup_engine.docker_client = docker
+        orch._self_backup = AsyncMock()
+        orch._internal_excludes = AsyncMock(return_value=[])
+        # The preview uses exactly the same planner as the eventual upload.
+        async with aiosqlite.connect(db_path) as db:
+            db.row_factory = aiosqlite.Row
+            job = dict(await (await db.execute("SELECT * FROM backup_jobs WHERE id = 'job-1'")).fetchone())
+            plan = await orch.plan_file_sources(db, job, [], preview=True)
+        assert plan["automatic"] is True
+        assert plan["additional"] == [str(root / "auto")]
+        assert plan["warnings"] == []
+        orch._self_backup.assert_not_awaited()
+        orch.backup_engine.backup.assert_not_awaited()
+        result = await orch.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+        assert result["status"] == "success"
+        assert orch.backup_engine.backup.await_count == 2
+        for call in orch.backup_engine.backup.await_args_list:
+            _, paths, excludes, _ = call.args
+            assert paths == plan["paths"] == [str(mock_config.dump_dir), str(root / "parent"), str(root / "auto")]
+            assert excludes == plan["excludes"]
+            assert str(root / "parent/secret") in excludes
+            assert str(root / "auto/**/*.tmp") in excludes
+        async with aiosqlite.connect(db_path) as db:
+            assert (await (await db.execute("SELECT count(*) FROM watched_directories")).fetchone())[0] == 2
+        # Persist the exact shared plan and keep it even if the rules change later.
+        async with aiosqlite.connect(db_path) as db:
+            row = await (
+                await db.execute("SELECT plan_json FROM backup_execution_reports WHERE run_id = ?", (result["run_id"],))
+            ).fetchone()
+            report = json.loads(row[0])
+            assert report["selection"] == plan
+            expected_policy = {
+                "sample": "manual",
+                "structural": "manual",
+                "full": "manual",
+                "max_files": 3,
+                "max_file_bytes": 256 * 1024 * 1024,
+                "max_total_bytes": 256 * 1024 * 1024,
+            }
+            assert report["targets"] == [
+                {"id": "target-1", "name": "Local Test", "type": "local", "integrity_policy": expected_policy},
+                {"id": "target-2", "name": "Second", "type": "local", "integrity_policy": expected_policy},
+            ]
+            dispositions = {m["source"]: m["disposition"] for m in plan["mounts"]}
+            assert dispositions["/host/apps/parent"] == "under_manual_root"
+            assert dispositions["/host/apps/parent/secret"] == "excluded"
+            assert dispositions["/unavailable"] == "excluded"
+            assert dispositions["/host/apps/auto"] == "automatic_root"
+            assert report["selection"]["mount_policies"] == policies
+            assert report["selection"]["roots"][-1]["origin"] == "automatic"
+            assert {r["path"] for r in report["selection"]["omitted_roots"]} == {str(root / "parent/secret")}
+            await db.execute("UPDATE settings SET value = '[]' WHERE key = 'docker_mount_exclusions'")
+            unchanged = await (
+                await db.execute("SELECT plan_json FROM backup_execution_reports WHERE run_id = ?", (result["run_id"],))
+            ).fetchone()
+            assert unchanged[0] == row[0]
+            await db.rollback()
+        # A later discovery outage must not silently run manual parents without policies.
+        orch.backup_engine.backup.reset_mock()
+        docker.containers.list.side_effect = RuntimeError("offline")
+        result = await orch.run_backup("job-1", trigger="manual", skip_databases=True, skip_flash=True)
+        assert result["status"] == "failed"
+        assert "Cannot enforce Docker mount exclusions" in result["error"]
+        orch.backup_engine.backup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_file_selection_preview_does_not_create_storage_markers(db_path, mock_config, tmp_path):
+    from app.services.backup_engine import EXCLUDE_MARKER
+    from app.services.orchestrator import _EXCLUDE_MARKER_TEXT
+
+    orch = make_orchestrator(mock_config)
+    orch.backup_engine.docker_client = None
+    mock_config.restore_dir.mkdir()
+    repository = tmp_path / "target" / "arkive-repo"
+    repository.mkdir(parents=True)
+    old_marker = repository.parent / EXCLUDE_MARKER
+    old_marker.write_text(_EXCLUDE_MARKER_TEXT)
+    async with aiosqlite.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute("UPDATE storage_targets SET config = ?", (json.dumps({"path": str(repository.parent)}),))
+        await db.commit()
+        job = dict(await (await db.execute("SELECT * FROM backup_jobs WHERE id = 'job-1'")).fetchone())
+        plan = await orch.plan_file_sources(db, job, [], preview=True)
+        assert plan["automatic"] is False
+        assert plan["paths"] == [str(mock_config.dump_dir)]
+        assert str(repository) in plan["excludes"]
+        assert str(mock_config.restore_dir) in plan["excludes"]
+        assert old_marker.is_file()
+        assert not (repository / EXCLUDE_MARKER).exists()
+        assert not (mock_config.restore_dir / EXCLUDE_MARKER).exists()
+        assert (await (await db.execute("SELECT count(*) FROM job_runs")).fetchone())[0] == 0
+        actual = await orch._internal_excludes(db)
+        assert actual == plan["excludes"]
+        assert not old_marker.exists()
+        assert (repository / EXCLUDE_MARKER).is_file()
+        assert (mock_config.restore_dir / EXCLUDE_MARKER).is_file()
+    orch.backup_engine.backup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_execution_report_records_target_time_and_observed_snapshot(db_path, mock_config):
+    orch = make_orchestrator(mock_config)
+    orch._self_backup = AsyncMock()
+    snap_id = "a" * 64
+    run_id = "report01"
+
+    async def backup(*args, **kwargs):
+        import asyncio
+
+        await asyncio.sleep(0.03)
+        return {
+            "status": "success",
+            "snapshot_id": snap_id,
+            "total_bytes_processed": 1024,
+            "stats": {"total_bytes_processed": 1024, "data_added_packed": 100},
+        }
+
+    orch.backup_engine.backup.side_effect = backup
+    orch._internal_excludes = AsyncMock(return_value=[])
+    orch.backup_engine.snapshots.side_effect = None
+    orch.backup_engine.snapshots.return_value = [
+        {
+            "id": snap_id,
+            "short_id": snap_id[:8],
+            "time": "2026-12-25T21:00:00Z",
+            "tags": ["job:job-1", f"run:{run_id}"],
+            "paths": [str(mock_config.dump_dir)],
+            "excludes": [],
+            "tree": "b" * 64,
+            "size": 1024,
+        }
+    ]
+    result = await orch.run_backup("job-1", skip_databases=True, skip_flash=True, run_id=run_id)
+    assert result["status"] == "success"
+    async with aiosqlite.connect(db_path) as db:
+        row = await (
+            await db.execute(
+                "SELECT id, duration_seconds, upload_bytes, stats FROM job_run_targets WHERE run_id = ?", (run_id,)
+            )
+        ).fetchone()
+        assert row[1] >= 0.02
+        assert row[2] == 1024  # legacy field still means logical processed bytes
+        assert json.loads(row[3])["data_added_packed"] == 100
+        evidence = await (
+            await db.execute("SELECT metadata_json FROM backup_snapshot_evidence WHERE run_target_id = ?", (row[0],))
+        ).fetchone()
+        assert json.loads(evidence[0]) == {
+            "snapshot_id": snap_id,
+            "tree": "b" * 64,
+            "paths": [str(mock_config.dump_dir)],
+            "excludes": [],
+        }

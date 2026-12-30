@@ -10,6 +10,8 @@ import aiosqlite
 
 # Defaults for settings read outside the settings API.
 DEFAULTS: dict[str, str] = {
+    "automatic_docker_backup": "false",
+    "docker_mount_exclusions": "[]",
     "backup_timeout_minutes": "60",  # 0 = no runtime limit per target/attempt
     "heartbeat_url": "",
     "stale_backup_hours": "0",  # 0 = derive from each job's schedule

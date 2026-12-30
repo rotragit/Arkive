@@ -1,7 +1,7 @@
-"""Unit tests for the restic integrity check system job.
+"""Unit tests for per-target structural integrity scheduling.
 
 Tests verify:
-- Integrity check job is registered with correct trigger (Sunday 5 AM)
+- Policy-aware integrity job is registered every 15 minutes
 - Job calls backup_engine.check() for each enabled target
 - Failed checks trigger notifications via notifier
 - Job handles empty target list gracefully
@@ -16,11 +16,13 @@ import pytest
 pytestmark = pytest.mark.forked
 
 import aiosqlite
-from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from app.core.database import SCHEMA_SQL
+from app.services.integrity_policy import IntegrityPolicy
 from app.services.scheduler import (
     SYSTEM_JOB_INTEGRITY_CHECK,
+    SYSTEM_JOB_INTEGRITY_VERIFY,
     ArkiveScheduler,
 )
 
@@ -98,6 +100,10 @@ async def _insert_target(db_path, target_id="t1", name="Local", type_="local", e
                VALUES (?, ?, ?, ?, ?, 'unknown')""",
             (target_id, name, type_, enabled, config_str),
         )
+        await db.execute(
+            "INSERT OR REPLACE INTO target_integrity_policies VALUES (?,?)",
+            (target_id, IntegrityPolicy(structural="daily").model_dump_json()),
+        )
         await db.commit()
 
 
@@ -112,28 +118,21 @@ class TestIntegrityCheckRegistration:
     def test_integrity_check_job_registered(self, scheduler):
         """_register_system_jobs registers the integrity check job."""
         scheduler._register_system_jobs()
-        job = scheduler.scheduler.get_job(SYSTEM_JOB_INTEGRITY_CHECK)
+        job = scheduler.scheduler.get_job(SYSTEM_JOB_INTEGRITY_VERIFY)
         assert job is not None
 
     def test_integrity_check_job_has_correct_name(self, scheduler):
         """Integrity check job has a human-readable name."""
         scheduler._register_system_jobs()
-        job = scheduler.scheduler.get_job(SYSTEM_JOB_INTEGRITY_CHECK)
-        assert job.name == "Integrity Check"
+        job = scheduler.scheduler.get_job(SYSTEM_JOB_INTEGRITY_VERIFY)
+        assert job.name == "Target Integrity Verification"
 
-    def test_integrity_check_job_trigger_is_sunday_5am(self, scheduler):
-        """Integrity check trigger is CronTrigger with day_of_week=sun, hour=5, minute=0."""
+    def test_integrity_check_job_trigger_is_policy_poll(self, scheduler):
         scheduler._register_system_jobs()
-        job = scheduler.scheduler.get_job(SYSTEM_JOB_INTEGRITY_CHECK)
-
-        trigger = job.trigger
-        assert isinstance(trigger, CronTrigger)
-
-        # Inspect trigger fields by name
-        field_map = {f.name: f for f in trigger.fields}
-        assert str(field_map["day_of_week"]) == "sun"
-        assert str(field_map["hour"]) == "5"
-        assert str(field_map["minute"]) == "0"
+        job = scheduler.scheduler.get_job(SYSTEM_JOB_INTEGRITY_VERIFY)
+        assert isinstance(job.trigger, IntervalTrigger)
+        assert job.trigger.interval.total_seconds() == 900
+        assert scheduler.scheduler.get_job(SYSTEM_JOB_INTEGRITY_CHECK) is None
 
     def test_integrity_check_constant_value(self):
         """SYSTEM_JOB_INTEGRITY_CHECK constant has expected string value."""
@@ -177,18 +176,12 @@ class TestIntegrityCheckExecution:
         assert mock_backup_engine.check.await_count == 1
 
     @pytest.mark.asyncio
-    async def test_check_logs_activity_on_success(self, scheduler, mock_backup_engine, mock_config):
-        """A successful integrity check logs an activity entry."""
+    async def test_check_records_attempt_on_success(self, scheduler, mock_backup_engine, mock_config):
         await _insert_target(mock_config.db_path, "t1", "Local", "local", 1, "{}")
         await scheduler._run_integrity_check()
-
         async with aiosqlite.connect(mock_config.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute("SELECT * FROM activity_log WHERE type = 'system' AND action = 'integrity_check'")
-            row = await cursor.fetchone()
-
-        assert row is not None
-        assert "Integrity check completed" in row["message"]
+            row = await (await db.execute("SELECT status FROM integrity_attempts WHERE kind='structural'")).fetchone()
+        assert row[0] == "passed"
 
     @pytest.mark.asyncio
     async def test_check_continues_on_single_target_failure(
@@ -231,7 +224,7 @@ class TestIntegrityCheckNotifications:
         mock_notifier.send.assert_awaited_once()
         args = mock_notifier.send.call_args
         assert args[0][0] == "verification.failed"
-        assert args[0][3] == "error"
+        assert args.kwargs["severity"] == "error"
 
     @pytest.mark.asyncio
     async def test_notification_body_contains_target_name(
@@ -246,7 +239,8 @@ class TestIntegrityCheckNotifications:
         args = mock_notifier.send.call_args
         body = args[0][2]
         assert "OffSiteBackup" in body
-        assert "corrupt index" in body
+        assert "structural failed" in body
+        assert "corrupt index" not in body
 
     @pytest.mark.asyncio
     async def test_notification_not_sent_on_success(self, scheduler, mock_backup_engine, mock_notifier, mock_config):
@@ -269,7 +263,9 @@ class TestIntegrityCheckNotifications:
 
         await scheduler._run_integrity_check()
 
-        assert mock_notifier.send.await_count == 2
+        assert mock_notifier.send.await_count == 1
+        assert "Repo1" in mock_notifier.send.call_args.args[2]
+        assert "Repo2" in mock_notifier.send.call_args.args[2]
 
     @pytest.mark.asyncio
     async def test_no_notification_without_notifier(self, mock_orchestrator, mock_config, mock_backup_engine):
@@ -350,8 +346,20 @@ class TestIntegrityCheckIdempotency:
         scheduler._register_system_jobs()
         scheduler._register_system_jobs()
 
-        jobs = [j for j in scheduler.scheduler.get_jobs() if j.id == SYSTEM_JOB_INTEGRITY_CHECK]
+        jobs = [j for j in scheduler.scheduler.get_jobs() if j.id == SYSTEM_JOB_INTEGRITY_VERIFY]
         assert len(jobs) == 1
+
+    def test_legacy_job_is_removed_without_duplicating_policy_job(self, scheduler):
+        scheduler.scheduler.add_job(
+            scheduler._run_integrity_check,
+            trigger=IntervalTrigger(minutes=60),
+            id=SYSTEM_JOB_INTEGRITY_CHECK,
+        )
+        scheduler._register_system_jobs()
+        scheduler._register_system_jobs()
+        ids = [job.id for job in scheduler.scheduler.get_jobs()]
+        assert SYSTEM_JOB_INTEGRITY_CHECK not in ids
+        assert ids.count(SYSTEM_JOB_INTEGRITY_VERIFY) == 1
 
     def test_integrity_job_id_is_unique_in_scheduler(self, scheduler):
         """After double registration, only one job has the integrity check ID."""
@@ -359,7 +367,7 @@ class TestIntegrityCheckIdempotency:
         scheduler._register_system_jobs()
 
         all_ids = [j.id for j in scheduler.scheduler.get_jobs()]
-        assert all_ids.count(SYSTEM_JOB_INTEGRITY_CHECK) == 1
+        assert all_ids.count(SYSTEM_JOB_INTEGRITY_VERIFY) == 1
 
     @pytest.mark.asyncio
     async def test_start_registers_integrity_job(self, scheduler):
@@ -367,4 +375,35 @@ class TestIntegrityCheckIdempotency:
         with patch.object(scheduler.scheduler, "start"):
             await scheduler.start()
 
-        assert scheduler.scheduler.get_job(SYSTEM_JOB_INTEGRITY_CHECK) is not None
+        assert scheduler.scheduler.get_job(SYSTEM_JOB_INTEGRITY_VERIFY) is not None
+
+
+@pytest.mark.asyncio
+async def test_periodic_events_distinguish_busy_idle_and_failed(scheduler, mock_config, mock_backup_engine):
+    from app.services.lock_manager import BackupLockManager
+
+    scheduler.event_bus = MagicMock(publish=AsyncMock())
+    lock = BackupLockManager(mock_config.config_dir)
+    assert lock.acquire_backup_lock("test")
+    try:
+        await scheduler._run_integrity_verify()
+        scheduler.event_bus.publish.assert_awaited_once_with(
+            "verification:status", {"origin": "periodic", "status": "deferred_busy", "targets_checked": 0}
+        )
+    finally:
+        lock.release_backup_lock()
+    await scheduler._run_integrity_verify()
+    scheduler.event_bus.publish.assert_awaited_with(
+        "verification:status", {"origin": "periodic", "status": "nothing_due", "targets_checked": 0}
+    )
+    await _insert_target(mock_config.db_path)
+    mock_backup_engine.check.return_value = {"status": "failed"}
+    await scheduler._run_integrity_verify()
+    scheduler.event_bus.publish.assert_awaited_with(
+        "verification:failed", {"origin": "periodic", "status": "failed", "targets_checked": 1}
+    )
+    mock_backup_engine.check.return_value = {"status": "success"}
+    await scheduler._run_integrity_verify()
+    scheduler.event_bus.publish.assert_awaited_with(
+        "verification:completed", {"origin": "periodic", "status": "completed", "targets_checked": 1}
+    )

@@ -270,3 +270,106 @@ async def test_import_rejects_invalid_watched_exclusions_before_replacing_direct
     listed = await client.get("/api/directories", headers=headers)
     assert listed.json()["directories"][0]["id"] == created.json()["id"]
     assert listed.json()["directories"][0]["exclude_patterns"] == ["cache/"]
+
+
+async def test_automatic_docker_backup_setting_roundtrip(client):
+    headers = auth_headers(await setup_auth(client))
+    assert (await client.get("/api/settings", headers=headers)).json()["automatic_docker_backup"] is False
+    assert (
+        await client.put("/api/settings", json={"settings": {"automatic_docker_backup": "true"}}, headers=headers)
+    ).status_code == 200
+    assert (await client.get("/api/settings", headers=headers)).json()["automatic_docker_backup"] is True
+    exported = await client.get("/api/settings/export", headers=headers)
+    settings = yaml.safe_load(exported.text)["arkive_config"]["settings"]
+    assert any(s["key"] == "automatic_docker_backup" and s["value"] == "true" for s in settings)
+    assert (
+        await client.put("/api/settings/automatic_docker_backup", json={"value": "false"}, headers=headers)
+    ).status_code == 200
+    assert (await client.get("/api/settings", headers=headers)).json()["automatic_docker_backup"] is False
+    imported = await client.post(
+        "/api/settings/import", content=exported.content, headers={**headers, "Content-Type": "application/x-yaml"}
+    )
+    assert imported.status_code == 200
+    assert (await client.get("/api/settings", headers=headers)).json()["automatic_docker_backup"] is True
+    assert (await client.post("/api/settings/reset", json={"confirm": True}, headers=headers)).status_code == 200
+    assert (await client.get("/api/settings", headers=headers)).json()["automatic_docker_backup"] is False
+
+
+async def test_automatic_docker_backup_rejects_invalid_values(client):
+    headers = auth_headers(await setup_auth(client))
+    for url, payload in (
+        ("/api/settings", {"settings": {"automatic_docker_backup": "maybe"}}),
+        ("/api/settings/automatic_docker_backup", {"value": "1"}),
+    ):
+        assert (await client.put(url, json=payload, headers=headers)).status_code == 422
+    imported = yaml.safe_dump(
+        {"arkive_config": {"version": 1, "settings": [{"key": "automatic_docker_backup", "value": "maybe"}]}}
+    )
+    response = await client.post(
+        "/api/settings/import", content=imported.encode(), headers={**headers, "Content-Type": "application/x-yaml"}
+    )
+    assert response.status_code == 200
+    assert any("automatic_docker_backup" in warning for warning in response.json()["warnings"])
+    assert (await client.get("/api/settings", headers=headers)).json()["automatic_docker_backup"] is False
+
+
+async def test_mount_policy_roundtrip_and_concurrent_edit(client):
+    url = "/api/directories/docker-mounts/policies"
+    headers = auth_headers(await setup_auth(client))
+    policy = {
+        "type": "bind",
+        "source": "/host/app",
+        "volume_name": None,
+        "excluded": False,
+        "exclude_patterns": ["cache/"],
+    }
+    raw = json.dumps([policy])
+    assert (await client.put(url, json={"expected": "[]", "value": raw})).status_code in (401, 403)
+    settings = await client.get("/api/settings", headers=headers)
+    assert settings.json()["docker_mount_exclusions"] == "[]"
+    saved = await client.put(url, json={"expected": "[]", "value": raw}, headers=headers)
+    assert saved.status_code == 200
+    revision = saved.json()["value"]
+    assert json.loads(revision) == [policy]
+    assert (await client.put(url, json={"expected": "[]", "value": "[]"}, headers=headers)).status_code == 409
+    assert (await client.put(url, json={"expected": revision, "value": "invalid"}, headers=headers)).status_code == 422
+    settings = await client.get("/api/settings", headers=headers)
+    assert settings.json()["docker_mount_exclusions"] == revision
+    exported = await client.get("/api/settings/export", headers=headers)
+    rows = yaml.safe_load(exported.text)["arkive_config"]["settings"]
+    assert any(r["key"] == "docker_mount_exclusions" and json.loads(r["value"]) == [policy] for r in rows)
+    assert (await client.put(url, json={"expected": revision, "value": "[]"}, headers=headers)).status_code == 200
+    imported = await client.post(
+        "/api/settings/import", content=exported.content, headers={**headers, "Content-Type": "application/x-yaml"}
+    )
+    assert imported.status_code == 200
+    assert json.loads((await client.get("/api/settings", headers=headers)).json()["docker_mount_exclusions"]) == [
+        policy
+    ]
+
+
+async def test_invalid_mount_policy_import_refused_before_settings_change(client):
+    headers = auth_headers(await setup_auth(client))
+    raw = yaml.safe_dump(
+        {
+            "arkive_config": {
+                "version": 1,
+                "settings": [
+                    {"key": "automatic_docker_backup", "value": "true"},
+                    {"key": "docker_mount_exclusions", "value": "invalid"},
+                ],
+            }
+        }
+    )
+    response = await client.post(
+        "/api/settings/import", content=raw.encode(), headers={**headers, "Content-Type": "application/x-yaml"}
+    )
+    assert response.status_code == 422
+    settings = (await client.get("/api/settings", headers=headers)).json()
+    assert settings["automatic_docker_backup"] is False
+    assert settings["docker_mount_exclusions"] == "[]"
+    for url, payload in (
+        ("/api/settings", {"settings": {"docker_mount_exclusions": "{}"}}),
+        ("/api/settings/docker_mount_exclusions", {"value": "{}"}),
+    ):
+        assert (await client.put(url, json=payload, headers=headers)).status_code == 422

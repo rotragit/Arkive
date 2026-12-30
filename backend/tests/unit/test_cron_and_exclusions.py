@@ -217,9 +217,23 @@ async def test_orchestrator_skips_excluded_databases(tmp_path):
     )
     engine = MagicMock()
     engine.init_repo = AsyncMock(return_value=True)
-    engine.backup = AsyncMock(return_value={"status": "success", "snapshot_id": "abc", "total_bytes_processed": 1})
+    engine.backup = AsyncMock(return_value={"status": "success", "snapshot_id": "abcdef12", "total_bytes_processed": 1})
     engine.forget = AsyncMock(return_value={"status": "success"})
-    engine.snapshots = AsyncMock(return_value=[])
+
+    async def snapshots(target):
+        _, paths, excludes, tags = engine.backup.await_args.args
+        return [
+            {
+                "id": "abcdef12" + "0" * 56,
+                "short_id": "abcdef12",
+                "size": 1,
+                "paths": paths,
+                "excludes": excludes,
+                "tags": tags,
+            }
+        ]
+
+    engine.snapshots = AsyncMock(side_effect=snapshots)
     orch = BackupOrchestrator(
         discovery=MagicMock(scan=AsyncMock(return_value=containers)),
         db_dumper=dumper,

@@ -626,7 +626,7 @@ class BackupEngine:
         )
         return result.returncode == 0
 
-    async def check(self, target: dict) -> dict:
+    async def check(self, target: dict, *, read_data: bool = False) -> dict:
         """Run restic check to verify repository integrity."""
         password = await self._get_password()
         if not password:
@@ -636,7 +636,16 @@ class BackupEngine:
         if target.get("type") != "local":
             env["RCLONE_CONFIG"] = str(self.config.rclone_config)
         result = await run_command(
-            ["restic", "check", "-r", repo, "--json", "--retry-lock", RETRY_LOCK],
+            [
+                "restic",
+                "check",
+                "-r",
+                repo,
+                "--json",
+                "--retry-lock",
+                RETRY_LOCK,
+                *(["--read-data"] if read_data else []),
+            ],
             env=env,
             timeout=3600,
         )
@@ -645,6 +654,24 @@ class BackupEngine:
             "output": result.stdout[:1000] if result.stdout else "",
             "error": result.stderr[:500] if result.returncode != 0 and result.stderr else None,
         }
+
+    async def sample_files(self, target: dict, snapshot_id: str) -> list[dict]:
+        """List regular files with their exact snapshot paths and sizes."""
+        snapshot_id = _validate_snapshot_id(snapshot_id)
+        password = await self._get_password()
+        if not password:
+            raise ResticError("No encryption password configured")
+        env = self._get_restic_env(password)
+        if target.get("type") != "local":
+            env["RCLONE_CONFIG"] = str(self.config.rclone_config)
+        result = await run_command(
+            ["restic", "ls", "-r", self._repo_path(target), "--json", "--recursive", "--", snapshot_id],
+            env=env,
+            timeout=600,
+        )
+        if result.returncode != 0:
+            raise ResticError("Snapshot file listing failed")
+        return [entry for line in result.stdout.splitlines() if (entry := json.loads(line)).get("type") == "file"]
 
     async def ls(self, target: dict, snapshot_id: str, path: str = "/", strict: bool = False) -> list[dict]:
         """List files in a snapshot.

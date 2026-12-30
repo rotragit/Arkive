@@ -21,7 +21,7 @@ import os
 import re
 import sqlite3
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiosqlite
 import pytest
@@ -117,193 +117,44 @@ class TestVerificationNotification:
         notifier.send = AsyncMock(return_value=[{"channel_id": "ch1", "status": "sent"}])
         return notifier
 
-    @pytest.fixture
-    def mock_verify_engine_failed(self):
-        """VerifyEngine that returns a failed target result."""
-        ve = MagicMock()
-        ve.verify_all_targets = AsyncMock(
-            return_value={
-                "status": "completed",
-                "overall_trust_score": 25.0,
-                "targets": [
-                    {
-                        "target_id": "t1",
-                        "target_name": "Local Backup",
-                        "status": "failed",
-                        "trust_score": 25.0,
-                        "error": "restic check failed",
-                    },
-                ],
-            }
-        )
-        return ve
-
-    @pytest.fixture
-    def mock_verify_engine_success(self):
-        """VerifyEngine that returns a successful result."""
-        ve = MagicMock()
-        ve.verify_all_targets = AsyncMock(
-            return_value={
-                "status": "completed",
-                "overall_trust_score": 95.0,
-                "targets": [
-                    {
-                        "target_id": "t1",
-                        "target_name": "Local Backup",
-                        "status": "completed",
-                        "trust_score": 95.0,
-                    },
-                ],
-            }
-        )
-        return ve
-
-    @pytest.fixture
-    def mock_verify_engine_low_score(self):
-        """VerifyEngine that returns a low trust score (below 50)."""
-        ve = MagicMock()
-        ve.verify_all_targets = AsyncMock(
-            return_value={
-                "status": "completed",
-                "overall_trust_score": 35.0,
-                "targets": [
-                    {
-                        "target_id": "t1",
-                        "target_name": "B2 Cloud",
-                        "status": "completed",
-                        "trust_score": 35.0,
-                    },
-                ],
-            }
-        )
-        return ve
-
-    async def test_notification_sent_on_failed_target(
-        self,
-        mock_config,
-        mock_notifier,
-        mock_verify_engine_failed,
-    ):
-        """Notification is sent when a target verification fails."""
+    @pytest.mark.parametrize("failures, expected", [([], False), (["Local Backup: structural failed"], True)])
+    async def test_periodic_notification(self, mock_config, mock_notifier, failures, expected):
         from app.services.scheduler import ArkiveScheduler
+        from app.services.target_integrity import PeriodicResult
 
-        orch = MagicMock()
         sched = ArkiveScheduler(
-            orchestrator=orch,
-            config=mock_config,
-            verify_engine=mock_verify_engine_failed,
-            notifier=mock_notifier,
+            orchestrator=MagicMock(), config=mock_config, backup_engine=MagicMock(), notifier=mock_notifier
         )
-        await sched._run_integrity_verify()
+        with patch("app.services.scheduler.TargetIntegrity.periodic", new_callable=AsyncMock) as periodic:
+            periodic.return_value = PeriodicResult("failed" if failures else "nothing_due", failures)
+            await sched._run_integrity_verify()
+        if expected:
+            mock_notifier.send.assert_awaited_once()
+            assert mock_notifier.send.call_args.args[0] == "verification.failed"
+            assert "Local Backup" in mock_notifier.send.call_args.args[2]
+        else:
+            mock_notifier.send.assert_not_awaited()
 
-        mock_notifier.send.assert_awaited_once()
-        call_args = mock_notifier.send.call_args
-        assert call_args[0][0] == "verification.failed"
-        assert "Local Backup" in call_args[0][2]
-
-    async def test_notification_not_sent_on_success(
-        self,
-        mock_config,
-        mock_notifier,
-        mock_verify_engine_success,
-    ):
-        """No notification is sent when all targets pass verification."""
+    async def test_notification_error_does_not_crash_scheduler(self, mock_config, mock_notifier):
         from app.services.scheduler import ArkiveScheduler
+        from app.services.target_integrity import PeriodicResult
 
-        orch = MagicMock()
+        mock_notifier.send.side_effect = RuntimeError("notification service down")
         sched = ArkiveScheduler(
-            orchestrator=orch,
-            config=mock_config,
-            verify_engine=mock_verify_engine_success,
-            notifier=mock_notifier,
+            orchestrator=MagicMock(), config=mock_config, backup_engine=MagicMock(), notifier=mock_notifier
         )
-        await sched._run_integrity_verify()
+        with patch("app.services.scheduler.TargetIntegrity.periodic", new_callable=AsyncMock) as periodic:
+            periodic.return_value = PeriodicResult("failed", ["Local Backup: structural failed"], 1)
+            await sched._run_integrity_verify()
 
-        mock_notifier.send.assert_not_awaited()
-
-    async def test_notification_sent_on_low_trust_score(
-        self,
-        mock_config,
-        mock_notifier,
-        mock_verify_engine_low_score,
-    ):
-        """Notification is sent when trust score is below 50."""
+    async def test_no_notifier(self, mock_config):
         from app.services.scheduler import ArkiveScheduler
+        from app.services.target_integrity import PeriodicResult
 
-        orch = MagicMock()
-        sched = ArkiveScheduler(
-            orchestrator=orch,
-            config=mock_config,
-            verify_engine=mock_verify_engine_low_score,
-            notifier=mock_notifier,
-        )
-        await sched._run_integrity_verify()
-
-        mock_notifier.send.assert_awaited_once()
-        call_args = mock_notifier.send.call_args
-        assert call_args[0][0] == "verification.failed"
-        assert "B2 Cloud" in call_args[0][2]
-
-    async def test_notification_skipped_without_notifier(
-        self,
-        mock_config,
-        mock_verify_engine_failed,
-    ):
-        """No crash when notifier is None and verification fails."""
-        from app.services.scheduler import ArkiveScheduler
-
-        orch = MagicMock()
-        sched = ArkiveScheduler(
-            orchestrator=orch,
-            config=mock_config,
-            verify_engine=mock_verify_engine_failed,
-            notifier=None,
-        )
-        # Should not raise
-        await sched._run_integrity_verify()
-
-    async def test_notification_error_does_not_crash_scheduler(
-        self,
-        mock_config,
-        mock_verify_engine_failed,
-    ):
-        """Notification send failure does not crash the scheduler job."""
-        from app.services.scheduler import ArkiveScheduler
-
-        notifier = MagicMock()
-        notifier.send = AsyncMock(side_effect=RuntimeError("notification service down"))
-
-        orch = MagicMock()
-        sched = ArkiveScheduler(
-            orchestrator=orch,
-            config=mock_config,
-            verify_engine=mock_verify_engine_failed,
-            notifier=notifier,
-        )
-        # Should not raise despite notification failure
-        await sched._run_integrity_verify()
-
-    async def test_notification_includes_trust_score(
-        self,
-        mock_config,
-        mock_notifier,
-        mock_verify_engine_failed,
-    ):
-        """Notification body includes the trust score value."""
-        from app.services.scheduler import ArkiveScheduler
-
-        orch = MagicMock()
-        sched = ArkiveScheduler(
-            orchestrator=orch,
-            config=mock_config,
-            verify_engine=mock_verify_engine_failed,
-            notifier=mock_notifier,
-        )
-        await sched._run_integrity_verify()
-
-        call_args = mock_notifier.send.call_args
-        body = call_args[0][2]
-        assert "25.0" in body  # trust score should be in body
+        sched = ArkiveScheduler(orchestrator=MagicMock(), config=mock_config, backup_engine=MagicMock(), notifier=None)
+        with patch("app.services.scheduler.TargetIntegrity.periodic", new_callable=AsyncMock) as periodic:
+            periodic.return_value = PeriodicResult("failed", ["Local Backup: structural failed"], 1)
+            await sched._run_integrity_verify()
 
 
 # ===========================================================================

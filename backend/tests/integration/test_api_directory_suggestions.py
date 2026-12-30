@@ -6,6 +6,7 @@ classification, one-click add from suggestion, and size estimation.
 """
 
 import os
+from unittest.mock import Mock
 
 import pytest
 
@@ -200,22 +201,43 @@ async def test_scan_includes_file_count(client):
 # ---------------------------------------------------------------------------
 
 
-async def test_scan_suggestions_sorted_by_priority(client):
-    """Suggestions should be sorted: unwatched first, then by priority."""
+async def test_scan_suggestions_sorted_by_priority(client, monkeypatch):
+    """Suggestions are sorted by watched status, priority, then path."""
+    from app.api import directories
+
+    # Substitute only the scanner's filesystem view, not process-wide os.path.
+    root = "/mnt/user"
+    entries = ["zeta", "large", "appdata", "alpha"]
+    sizes = {f"{root}/{name}": 10 for name in entries}
+    sizes[f"{root}/large"] = directories.SMALL_DIR_THRESHOLD + 1
+    sizes["/boot-config"] = 10
+    paths = {root, *sizes}
+    scanner_os = Mock(wraps=os)
+    scanner_os.path = Mock(wraps=os.path)
+    scanner_os.path.isdir.side_effect = paths.__contains__
+    scanner_os.listdir.return_value = entries
+    monkeypatch.setattr(directories, "os", scanner_os)
+    monkeypatch.setattr(directories, "_quick_size", lambda path, **kwargs: (sizes[path], 1))
+    monkeypatch.setattr(directories, "_is_media_dominated", lambda path: False)
+
     data = await do_setup(client)
-    resp = await client.post("/api/directories/scan", headers=auth_headers(data["api_key"]))
+    headers = auth_headers(data["api_key"])
+    watched = await client.post(
+        "/api/directories", json={"path": f"{root}/appdata", "label": "Appdata"}, headers=headers
+    )
+    assert watched.status_code == 201
+
+    resp = await client.post("/api/directories/scan", headers=headers)
     assert resp.status_code == 200
     suggestions = resp.json()["suggestions"]
 
-    if len(suggestions) < 2:
-        pytest.skip("Not enough suggestions to verify sort order")
-
-    priority_order = {"critical": 0, "recommended": 1, "optional": 2}
-    for i in range(len(suggestions) - 1):
-        a, b = suggestions[i], suggestions[i + 1]
-        a_key = (a["already_watched"], priority_order.get(a["priority"], 3))
-        b_key = (b["already_watched"], priority_order.get(b["priority"], 3))
-        assert a_key <= b_key, f"Suggestions not sorted: {a['path']} ({a_key}) should come before {b['path']} ({b_key})"
+    assert [(s["path"], s["priority"], s["already_watched"]) for s in suggestions] == [
+        ("/boot-config", "critical", False),
+        (f"{root}/alpha", "recommended", False),
+        (f"{root}/zeta", "recommended", False),
+        (f"{root}/large", "optional", False),
+        (f"{root}/appdata", "critical", True),
+    ]
 
 
 # ---------------------------------------------------------------------------
