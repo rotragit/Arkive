@@ -265,8 +265,7 @@ def select_sources(
         # Disabled watched directories are not silently re-enabled. If an
         # automatic parent would cover one, defer that mount until reviewed.
         if any(
-            _overlap(path, p) or ((other := mapped_host(p)) is not None and _overlap(host, other))
-            for p in disabled
+            _overlap(path, p) or ((other := mapped_host(p)) is not None and _overlap(host, other)) for p in disabled
         ):
             warnings.append(f"Docker mount overlaps a disabled watched directory: {source}")
             record(item, "not_selected", "Overlaps disabled watched directory")

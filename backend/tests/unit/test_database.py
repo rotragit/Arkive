@@ -269,8 +269,13 @@ async def test_migration_10_clears_only_exact_legacy_suggestion_sets(db_path, mo
     async with aiosqlite.connect(db_path) as db:
         # The stock v0.7.7 installation did not contain the development tables.
         await db.execute("DROP TRIGGER cleanup_target_integrity")
-        for table in ("integrity_attempts", "target_integrity_policies", "backup_restore_samples",
-                      "backup_snapshot_evidence", "backup_execution_reports"):
+        for table in (
+            "integrity_attempts",
+            "target_integrity_policies",
+            "backup_restore_samples",
+            "backup_snapshot_evidence",
+            "backup_execution_reports",
+        ):
             await db.execute(f"DROP TABLE {table}")
         await db.executemany(
             "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, ?)",
@@ -305,8 +310,13 @@ async def test_schema9_alignment_preserves_only_already_active_filters(tmp_path,
     async with aiosqlite.connect(path) as db:
         if not extended:
             await db.execute("DROP TRIGGER cleanup_target_integrity")
-            for table in ("integrity_attempts", "target_integrity_policies", "backup_restore_samples",
-                          "backup_snapshot_evidence", "backup_execution_reports"):
+            for table in (
+                "integrity_attempts",
+                "target_integrity_policies",
+                "backup_restore_samples",
+                "backup_snapshot_evidence",
+                "backup_execution_reports",
+            ):
                 await db.execute(f"DROP TABLE {table}")
         await db.execute(
             "INSERT INTO watched_directories (id, path, label, exclude_patterns, enabled) VALUES (?, ?, ?, ?, 1)",

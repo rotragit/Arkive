@@ -492,8 +492,11 @@ async def run_migrations(db_path: str | Path) -> int:
 
 async def _apply_exclusion_upgrade(db, tables: set[str]) -> None:
     legacy_extended = {
-        "backup_execution_reports", "backup_snapshot_evidence", "backup_restore_samples",
-        "target_integrity_policies", "integrity_attempts",
+        "backup_execution_reports",
+        "backup_snapshot_evidence",
+        "backup_restore_samples",
+        "target_integrity_policies",
+        "integrity_attempts",
     } <= tables
     if legacy_extended:
         logger.info("Preserving already active directory exclusions from legacy development schema 9")

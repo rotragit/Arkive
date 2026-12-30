@@ -276,7 +276,6 @@ def test_real_restic_mount_policy_backup_and_restore(monkeypatch, tmp_path):
         assert (restored / p.relative_to("/")).read_bytes() == p.read_bytes()
 
 
-
 def test_unraid_alias_policy_projects_into_manual_parent(monkeypatch, tmp_path):
     share = tmp_path / "share"
     app = share / "appdata" / "sonarr"
@@ -299,4 +298,7 @@ def test_unraid_alias_policy_projects_into_manual_parent(monkeypatch, tmp_path):
     )
     assert paths == [str(share)]
     assert str(app) in filters
-    assert next(item for item in adjusted["mounts"] if item["source"] == "/mnt/cache/appdata/sonarr")["reason"] == USER_EXCLUDED_REASON
+    assert (
+        next(item for item in adjusted["mounts"] if item["source"] == "/mnt/cache/appdata/sonarr")["reason"]
+        == USER_EXCLUDED_REASON
+    )

@@ -1416,7 +1416,11 @@ class BackupOrchestrator:
         try:
             cursor = await db.execute("SELECT value FROM settings WHERE key = 'platform'")
             platform = await cursor.fetchone()
-            rewrite_path = self.discovery._rewrite_path if self.discovery is not None and platform and platform[0] == "unraid" else None
+            rewrite_path = (
+                self.discovery._rewrite_path
+                if self.discovery is not None and platform and platform[0] == "unraid"
+                else None
+            )
             inventory = await asyncio.to_thread(scan_mounts, docker, protected, rewrite_path)
         except Exception as exc:
             logger.warning("Automatic Docker mount discovery failed (%s)", type(exc).__name__)
